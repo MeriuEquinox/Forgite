@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup

@@ -22,6 +22,7 @@ jobs:
       - name: Smoke test (imports + Windows OCR on a test image)
         shell: python
         run: |
+          import os, sys; sys.path.insert(0, os.getcwd())
           import cv2, numpy as np, forge_macro as fm
           print("OCR status:", fm.ocr_status())
           if fm.win_ocr_available():
