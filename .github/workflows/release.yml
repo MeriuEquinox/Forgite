@@ -1,0 +1,39 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check version matches tag
+        shell: bash
+        run: |
+          v=$(grep -oP '^VERSION = "\K[^"]+' forge_macro.py)
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "VERSION ($v) != tag (${GITHUB_REF_NAME})"; exit 1; }
+      - name: Build exe
+        run: |
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --onefile --windowed --name ForgeMacro forge_macro.py
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pkg | Out-Null
+          Copy-Item forge_macro.py,rocks.json,config.json,requirements.txt,README.md,build_exe.bat pkg/
+          Compress-Archive -Path pkg/* -DestinationPath ForgeMacro-source.zip
+          New-Item -ItemType Directory full/ForgeMacro | Out-Null
+          Copy-Item dist/ForgeMacro.exe,rocks.json,config.json,README.md full/ForgeMacro/
+          Compress-Archive -Path full/ForgeMacro -DestinationPath ForgeMacro-windows.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ForgeMacro.exe
+            ForgeMacro-source.zip
+            ForgeMacro-windows.zip
+          generate_release_notes: true

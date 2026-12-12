@@ -1,0 +1,273 @@
+{
+  "_note": "Rock -> ore drops. Built from community ore guides; edit freely if the game updates.",
+  "areas": {
+    "Stonewake's Cross": {
+      "Pebble": [
+        "Stone",
+        "Sand Stone",
+        "Copper",
+        "Iron",
+        "Poopite"
+      ],
+      "Rock": [
+        "Sand Stone",
+        "Copper",
+        "Iron",
+        "Cardboardite",
+        "Tin",
+        "Silver",
+        "Bananite",
+        "Mushroomite",
+        "Poopite"
+      ],
+      "Boulder": [
+        "Copper",
+        "Iron",
+        "Cardboardite",
+        "Tin",
+        "Silver",
+        "Gold",
+        "Bananite",
+        "Mushroomite",
+        "Platinum",
+        "Aite",
+        "Poopite"
+      ]
+    },
+    "Forgotten Kingdom": {
+      "Basalt Rock": [
+        "Cobalt",
+        "Titanium",
+        "Lapis Lazuli",
+        "Platinum",
+        "Eye Ore"
+      ],
+      "Basalt Core": [
+        "Cobalt",
+        "Titanium",
+        "Lapis Lazuli",
+        "Quartz",
+        "Amethyst",
+        "Topaz",
+        "Diamond",
+        "Sapphire",
+        "Cuprite",
+        "Emerald",
+        "Eye Ore"
+      ],
+      "Basalt Vein": [
+        "Quartz",
+        "Amethyst",
+        "Topaz",
+        "Diamond",
+        "Sapphire",
+        "Cuprite",
+        "Emerald",
+        "Ruby",
+        "Rivalite",
+        "Uranium",
+        "Mythril",
+        "Eye Ore",
+        "Lightite"
+      ],
+      "Volcanic Rock": [
+        "Volcanic Rock",
+        "Topaz",
+        "Cuprite",
+        "Obsidian",
+        "Rivalite",
+        "Eye Ore",
+        "Fireite",
+        "Magmaite",
+        "Demonite",
+        "Darkryte"
+      ]
+    },
+    "Goblin Cave": {
+      "Crimson Crystal": [
+        "Magenta Crystal Ore",
+        "Crimson Crystal Ore",
+        "Green Crystal Ore",
+        "Orange Crystal Ore",
+        "Blue Crystal Ore",
+        "Rainbow Crystal Ore",
+        "Arcane Crystal Ore",
+        "Galaxite"
+      ],
+      "Cyan Crystal": [
+        "Magenta Crystal Ore",
+        "Crimson Crystal Ore",
+        "Green Crystal Ore",
+        "Orange Crystal Ore",
+        "Blue Crystal Ore",
+        "Rainbow Crystal Ore",
+        "Arcane Crystal Ore",
+        "Galaxite"
+      ],
+      "Earth Crystal": [
+        "Magenta Crystal Ore",
+        "Crimson Crystal Ore",
+        "Green Crystal Ore",
+        "Orange Crystal Ore",
+        "Blue Crystal Ore",
+        "Rainbow Crystal Ore",
+        "Arcane Crystal Ore",
+        "Galaxite"
+      ],
+      "Light Crystal": [
+        "Magenta Crystal Ore",
+        "Crimson Crystal Ore",
+        "Green Crystal Ore",
+        "Orange Crystal Ore",
+        "Blue Crystal Ore",
+        "Rainbow Crystal Ore",
+        "Arcane Crystal Ore",
+        "Galaxite"
+      ]
+    },
+    "Frostspire Expanse": {
+      "Icy Pebble": [
+        "Tungsten",
+        "Sulfur",
+        "Pumice",
+        "Graphite",
+        "Aetherit",
+        "Emerald",
+        "Ruby",
+        "Rivalite",
+        "Uranium",
+        "Mythril"
+      ],
+      "Icy Rock": [
+        "Tungsten",
+        "Sulfur",
+        "Pumice",
+        "Graphite",
+        "Aetherit",
+        "Scheelite",
+        "Larimar",
+        "Neurotite",
+        "Iceite",
+        "Uranium",
+        "Mythril"
+      ],
+      "Icy Boulder": [
+        "Tungsten",
+        "Sulfur",
+        "Pumice",
+        "Graphite",
+        "Aetherit",
+        "Scheelite",
+        "Larimar",
+        "Neurotite",
+        "Frost Fossil",
+        "Tide Carve",
+        "Velchire",
+        "Sanctis",
+        "Snowite",
+        "Iceite"
+      ],
+      "Small Ice Crystal": [
+        "Aetherit",
+        "Scheelite",
+        "Mistvein",
+        "Lgarite",
+        "Voidfractal",
+        "Larimar",
+        "Neurotite",
+        "Frost Fossil",
+        "Tide Carve",
+        "Moltenfrost",
+        "Crimsonite",
+        "Velchire",
+        "Sanctis",
+        "Snowite",
+        "Iceite",
+        "Suryafal"
+      ],
+      "Medium Ice Crystal": [
+        "Mistvein",
+        "Lgarite",
+        "Voidfractal",
+        "Frost Fossil",
+        "Tide Carve",
+        "Moltenfrost",
+        "Crimsonite",
+        "Malachite",
+        "Aquajade",
+        "Cryptex",
+        "Galestor",
+        "Voidstar",
+        "Velchire",
+        "Sanctis",
+        "Snowite",
+        "Iceite",
+        "Suryafal"
+      ],
+      "Large Ice Crystal": [
+        "Mistvein",
+        "Lgarite",
+        "Voidfractal",
+        "Moltenfrost",
+        "Crimsonite",
+        "Malachite",
+        "Aquajade",
+        "Cryptex",
+        "Galestor",
+        "Voidstar",
+        "Velchire",
+        "Sanctis",
+        "Snowite",
+        "Etherealite",
+        "Suryafal"
+      ],
+      "Floating Crystal": [
+        "Mistvein",
+        "Lgarite",
+        "Voidfractal",
+        "Moltenfrost",
+        "Crimsonite",
+        "Malachite",
+        "Aquajade",
+        "Cryptex",
+        "Galestor",
+        "Voidstar",
+        "Etherealite",
+        "Suryafal"
+      ],
+      "Mosasaursit Wall": [
+        "Mosasaursit"
+      ]
+    },
+    "Raven Cave": {
+      "Small Red Crystal": [
+        "Frogite",
+        "Moon Stone"
+      ],
+      "Medium Red Crystal": [
+        "Frogite",
+        "Moon Stone",
+        "Gulabite",
+        "Coinite"
+      ],
+      "Large Red Crystal": [
+        "Frogite",
+        "Moon Stone",
+        "Gulabite",
+        "Coinite",
+        "Duranite",
+        "Evil Eye"
+      ],
+      "Heart of the Island": [
+        "Frogite",
+        "Moon Stone",
+        "Gulabite",
+        "Coinite",
+        "Duranite",
+        "Evil Eye",
+        "Stolen Heart",
+        "Heart of the Island"
+      ]
+    }
+  }
+}

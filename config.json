@@ -1,0 +1,97 @@
+{
+  "hotkeys": {
+    "start": "f1",
+    "stop": "f8",
+    "mark": "f9",
+    "record_stop": "f7"
+  },
+  "general": {
+    "pause_when_unfocused": true,
+    "focus_roblox_on_start": true
+  },
+  "rocks_selected": [],
+  "keep_ores": [],
+  "mining": {
+    "equip_key": "1",
+    "hold_seconds": 4.0,
+    "release_seconds": 0.15,
+    "no_ore_timeout_seconds": 25,
+    "reposition_steps": [
+      {
+        "do": "hold",
+        "key": "d",
+        "s": 0.35
+      },
+      {
+        "do": "wait",
+        "s": 0.3
+      }
+    ]
+  },
+  "sell": {
+    "enabled": true,
+    "every_minutes": 10,
+    "mode": "select_then_sell",
+    "find_by": "ocr",
+    "list_region": null,
+    "dark_text": false,
+    "template_threshold": 0.85,
+    "scroll_pages": 3,
+    "scroll_amount": -3,
+    "click_delay": 0.25,
+    "sell_button": "templates/sell_button.png",
+    "confirm_button": "templates/confirm.png",
+    "open_steps": [
+      {
+        "do": "path",
+        "file": "paths/to_seller.json"
+      },
+      {
+        "do": "key",
+        "key": "e",
+        "after": 1.5
+      }
+    ],
+    "close_steps": [
+      {
+        "do": "click_template",
+        "file": "templates/close.png",
+        "timeout": 2,
+        "optional": true,
+        "after": 0.5
+      },
+      {
+        "do": "path",
+        "file": "paths/back_to_mine.json"
+      }
+    ]
+  },
+  "detection": {
+    "method": "ocr",
+    "region": null,
+    "interval_seconds": 0.4,
+    "dedupe_window_seconds": 3.0,
+    "dark_text": false,
+    "template_threshold": 0.85,
+    "tesseract_cmd": "C:\\Program Files\\Tesseract-OCR\\tesseract.exe",
+    "discord_webhook_url": "",
+    "rare_ores": [
+      "Mythril",
+      "Uranium",
+      "Lightite",
+      "Fireite",
+      "Magmaite",
+      "Demonite",
+      "Darkryte",
+      "Eye Ore",
+      "Rainbow Crystal Ore",
+      "Arcane Crystal Ore",
+      "Galaxite"
+    ]
+  },
+  "extra_ores": [],
+  "update": {
+    "repo": "MeriuEquinox/forge-macro",
+    "check_on_startup": true
+  }
+}
