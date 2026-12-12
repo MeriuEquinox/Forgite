@@ -73,7 +73,6 @@
     "dedupe_window_seconds": 3.0,
     "dark_text": false,
     "template_threshold": 0.85,
-    "tesseract_cmd": "C:\\Program Files\\Tesseract-OCR\\tesseract.exe",
     "discord_webhook_url": "",
     "rare_ores": [
       "Mythril",
@@ -87,7 +86,8 @@
       "Rainbow Crystal Ore",
       "Arcane Crystal Ore",
       "Galaxite"
-    ]
+    ],
+    "ocr_engine": "windows"
   },
   "extra_ores": [],
   "update": {

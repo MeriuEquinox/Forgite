@@ -17,10 +17,24 @@ jobs:
         run: |
           v=$(grep -oP '^VERSION = "\K[^"]+' forge_macro.py)
           [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "VERSION ($v) != tag (${GITHUB_REF_NAME})"; exit 1; }
-      - name: Build exe
+      - name: Install
+        run: pip install -r requirements.txt pyinstaller
+      - name: Smoke test (imports + Windows OCR on a test image)
+        shell: python
         run: |
-          pip install -r requirements.txt pyinstaller
-          pyinstaller --onefile --windowed --name ForgeMacro forge_macro.py
+          import cv2, numpy as np, forge_macro as fm
+          print("OCR status:", fm.ocr_status())
+          if fm.win_ocr_available():
+              img = np.zeros((60, 420, 3), np.uint8)
+              cv2.putText(img, "+1 Lapis Lazuli", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+              lines = fm.ocr_lines(img)
+              print("OCR read:", lines)
+              m = fm.OreMatcher(fm.RockDB().all_ores())
+              assert any(m.match(t) == "Lapis Lazuli" for t, _ in lines), "Windows OCR did not read the test text"
+          else:
+              print("Runner has no OCR language pack; skipped OCR read test")
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --collect-all winrt --name ForgeMacro forge_macro.py
       - name: Package
         shell: pwsh
         run: |

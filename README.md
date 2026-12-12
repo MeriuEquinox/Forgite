@@ -1,10 +1,10 @@
-# The Forge Macro v2
+# The Forge Macro
 
 This version adds a settings window where you pick the rocks you're mining, a confirmation popup when you start, and timed auto-sell that sells only the ores those rocks drop.
 
 ## Install (Windows)
 1. Install Python 3.10 or newer, then run `pip install -r requirements.txt`.
-2. Install Tesseract OCR from https://github.com/UB-Mannheim/tesseract/wiki. The macro uses it to read ore pickup popups and the seller's item list.
+2. There's nothing extra to install for OCR. The macro uses Windows' built-in text recognition to read ore pickup popups and the seller's item list. It needs an English language pack, which most Windows installs already have. If the Log tab says OCR is unavailable, add English under Settings > Time & language > Language. Tesseract is still supported as a fallback: `pip install pytesseract` and set "OCR engine" to `tesseract`.
 3. Run `python forge_macro.py`. To build an exe instead, run `build_exe.bat` and use `dist\ForgeMacro.exe`.
 
 Run Roblox in windowed mode or fullscreen at a fixed resolution. Don't move or resize the window after you've set things up.

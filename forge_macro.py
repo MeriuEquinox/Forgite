@@ -28,11 +28,11 @@ import pydirectinput as pdi
 from pynput import keyboard, mouse
 
 try:
-    import pytesseract
+    import pytesseract  # optional fallback OCR engine
 except ImportError:
     pytesseract = None
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -187,16 +187,72 @@ def find_on_screen(template_path, threshold=0.8, region=None, img=None):
 
 
 def preprocess_text(img, dark_text=False):
+    """Binarized, 2x-upscaled image (used by Tesseract and saved for debugging)."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     if dark_text:
         gray = 255 - gray
     _, th = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return 255 - th  # dark text on light background for tesseract
+    return 255 - th
 
 
-def ocr_lines(img, dark_text=False, psm=11):
-    """OCR -> list of (text, (cx, cy)) with centers in *img* pixel coords."""
+# ---- Windows built-in OCR (Windows.Media.Ocr via pywinrt) ------------------------------
+_win_ocr = {"engine": None, "error": None}
+
+
+def _win_ocr_engine():
+    if _win_ocr["engine"] is None and _win_ocr["error"] is None:
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+            eng = OcrEngine.try_create_from_user_profile_languages()
+            if eng is None:
+                raise RuntimeError("no OCR language installed (add English in Windows Settings > Language)")
+            _win_ocr["engine"] = eng
+        except Exception as e:
+            _win_ocr["error"] = str(e)
+    return _win_ocr["engine"]
+
+
+def win_ocr_available():
+    return sys.platform == "win32" and _win_ocr_engine() is not None
+
+
+def _win_ocr_raw(img, scale):
+    """Returns list of (text, (x1, y1, x2, y2)) per line, coords in *img* pixels."""
+    import asyncio
+    from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.storage.streams import DataWriter
+    eng = _win_ocr_engine()
+    if eng is None:
+        return []
+    big = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1 else img
+    limit = eng.max_image_dimension
+    if max(big.shape[:2]) > limit:  # Windows OCR rejects oversized images
+        f = limit / max(big.shape[:2])
+        big = cv2.resize(big, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        scale *= f
+    rgba = cv2.cvtColor(big, cv2.COLOR_BGR2RGBA)
+    h, w = rgba.shape[:2]
+    writer = DataWriter()
+    writer.write_bytes(rgba.tobytes())
+    bmp = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), BitmapPixelFormat.RGBA8, w, h)
+
+    async def run():
+        return await eng.recognize_async(bmp)
+    result = asyncio.run(run())
+    out = []
+    for line in result.lines:
+        xs, ys, xe, ye = [], [], [], []
+        for word in line.words:
+            r = word.bounding_rect
+            xs.append(r.x); ys.append(r.y); xe.append(r.x + r.width); ye.append(r.y + r.height)
+        if xs:
+            out.append((line.text, (min(xs) / scale, min(ys) / scale, max(xe) / scale, max(ye) / scale)))
+    return out
+
+
+# ---- Tesseract fallback -----------------------------------------------------------------
+def _tess_raw(img, dark_text, psm):
     if pytesseract is None:
         return []
     pre = preprocess_text(img, dark_text)
@@ -207,14 +263,34 @@ def ocr_lines(img, dark_text=False, psm=11):
             continue
         key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
         x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
-        if key not in lines:
-            lines[key] = [[word], x, y, x + w, y + h]
-        else:
-            L = lines[key]
-            L[0].append(word)
-            L[1], L[2] = min(L[1], x), min(L[2], y)
-            L[3], L[4] = max(L[3], x + w), max(L[4], y + h)
-    return [(" ".join(w), ((x1 + x2) // 4, (y1 + y2) // 4)) for w, x1, y1, x2, y2 in lines.values()]
+        L = lines.setdefault(key, [[], x, y, x + w, y + h])
+        L[0].append(word)
+        L[1], L[2] = min(L[1], x), min(L[2], y)
+        L[3], L[4] = max(L[3], x + w), max(L[4], y + h)
+    return [(" ".join(wd), (x1 / 2, y1 / 2, x2 / 2, y2 / 2)) for wd, x1, y1, x2, y2 in lines.values()]
+
+
+OCR_ENGINE = {"name": "windows"}  # set from config at startup
+
+
+def ocr_status():
+    """(ok, message) describing the active OCR engine."""
+    if OCR_ENGINE["name"] == "tesseract":
+        return (pytesseract is not None, "Tesseract" if pytesseract else "Tesseract selected but pytesseract isn't installed")
+    if sys.platform != "win32":
+        return False, "Windows OCR only works on Windows"
+    if win_ocr_available():
+        return True, "Windows OCR"
+    return False, f"Windows OCR unavailable: {_win_ocr['error']}"
+
+
+def ocr_lines(img, dark_text=False, psm=11):
+    """OCR -> list of (text, (cx, cy)) line centers in *img* pixel coords."""
+    if OCR_ENGINE["name"] == "tesseract":
+        raw = _tess_raw(img, dark_text, psm)
+    else:
+        raw = _win_ocr_raw(img, 2.0)
+    return [(t, (int((x1 + x2) / 2), int((y1 + y2) / 2))) for t, (x1, y1, x2, y2) in raw]
 
 
 def roblox_focused():
@@ -261,6 +337,7 @@ class OreDetector:
         self.cfg, self.region, self.method = cfg, d["region"], d["method"]
         self.interval, self.window = d["interval_seconds"], d["dedupe_window_seconds"]
         self.matcher = OreMatcher(names)
+        OCR_ENGINE["name"] = d.get("ocr_engine", "windows")
         self.on_ore = on_ore
         self.history = deque()
         self.stop_evt = threading.Event()
@@ -270,10 +347,10 @@ class OreDetector:
                 self.templates[f.stem.replace("_", " ")] = load_template(f)
             if not self.templates:
                 log("WARNING: detection uses templates but templates/ores/ is empty.")
-        elif pytesseract is None:
-            log("WARNING: pytesseract not installed - OCR ore detection disabled.")
-        if pytesseract is not None and d.get("tesseract_cmd"):
-            pytesseract.pytesseract.tesseract_cmd = d["tesseract_cmd"]
+        else:
+            ok, msg = ocr_status()
+            if not ok:
+                log(f"WARNING: {msg} - OCR ore detection disabled.")
 
     def read_frame(self, img):
         found = Counter()
@@ -283,10 +360,8 @@ class OreDetector:
                 n = len(find_all(img, tpl, thr))
                 if n:
                     found[ore] += n
-        elif pytesseract is not None:
-            text = pytesseract.image_to_string(
-                preprocess_text(img, self.cfg["detection"].get("dark_text", False)), config="--psm 6")
-            for line in text.splitlines():
+        else:
+            for line, _ in ocr_lines(img, self.cfg["detection"].get("dark_text", False), psm=6):
                 line = line.strip()
                 if len(line) < 3:
                     continue
@@ -794,6 +869,7 @@ def apply_update(info):
 class App:
     def __init__(self):
         self.cfg = load_config()
+        OCR_ENGINE["name"] = self.cfg["detection"].get("ocr_engine", "windows")
         self.db = RockDB()
         self.stats = Stats()
         self.macro = None
@@ -939,7 +1015,7 @@ class App:
         ("Pickaxe hotbar key", ("mining", "equip_key"), str),
         ("Pause when Roblox unfocused", ("general", "pause_when_unfocused"), bool),
         ("Pickup detection (ocr / template)", ("detection", "method"), str),
-        ("Tesseract path", ("detection", "tesseract_cmd"), str),
+        ("OCR engine (windows / tesseract)", ("detection", "ocr_engine"), str),
         ("Discord webhook URL (optional)", ("detection", "discord_webhook_url"), str),
         ("Rare ores (comma separated)", ("detection", "rare_ores"), list),
     ]
@@ -975,6 +1051,7 @@ class App:
             messagebox.showerror("Invalid value", str(e))
             return False
         save_config(self.cfg)
+        OCR_ENGINE["name"] = self.cfg["detection"].get("ocr_engine", "windows")
         log("Settings saved.")
         return True
 
@@ -1150,10 +1227,12 @@ class App:
                 warns.append("Sell list region not set (Setup tab, step 4).")
             if not p(s["sell_button"]).exists():
                 warns.append("Sell button image not captured (Setup tab, step 5).")
-            if s["find_by"] == "ocr" and pytesseract is None:
-                warns.append("pytesseract not installed - can't read the sell list.")
+            if s["find_by"] == "ocr" and not ocr_status()[0]:
+                warns.append(ocr_status()[1] + " - can't read the sell list.")
         if not cfg["detection"].get("region"):
             warns.append("Ore popup region not set - pickups won't be counted.")
+        elif cfg["detection"]["method"] == "ocr" and not ocr_status()[0]:
+            warns.append(ocr_status()[1] + " - pickups won't be counted.")
         return errs, warns
 
     def show_confirm(self):
