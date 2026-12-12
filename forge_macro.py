@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -226,7 +226,8 @@ def _win_ocr_raw(img, scale):
     if eng is None:
         return []
     big = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale != 1 else img
-    limit = eng.max_image_dimension
+    from winrt.windows.media.ocr import OcrEngine
+    limit = getattr(OcrEngine, "max_image_dimension", None) or 2600  # static property
     if max(big.shape[:2]) > limit:  # Windows OCR rejects oversized images
         f = limit / max(big.shape[:2])
         big = cv2.resize(big, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
