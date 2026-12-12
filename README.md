@@ -39,3 +39,8 @@ If the ore names in the sell menu are hard to read, set "Find ores in sell list 
 `rocks.json` maps each rock to the ores it drops, covering 23 rocks across Stonewake's Cross, Forgotten Kingdom, Goblin Cave, Frostspire Expanse and Raven Cave. If the game updates, edit it directly. To show a rock icon next to a rock's name, put `images/rocks/<Rock Name>.png` in the folder.
 
 Note: using macros in Roblox can break the game's or Roblox's rules. Use it at your own risk.
+
+## Updates
+The **Updates** tab checks this repo's latest GitHub release. It also checks on startup, and you can turn that off. **Update now** downloads the new version and restarts the macro. Your config, recorded paths, captured images and logs are kept, and any new settings are added with their default values.
+
+**Publishing a new version:** bump `VERSION` in `forge_macro.py`, commit, then push a matching tag (`git tag v2.2.0 && git push origin v2.2.0`). GitHub Actions builds `ForgeMacro.exe` on Windows and publishes the release with `ForgeMacro.exe`, `ForgeMacro-source.zip` and `ForgeMacro-windows.zip`.
