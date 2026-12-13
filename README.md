@@ -1,46 +1,34 @@
 # The Forge Macro
 
-This version adds a settings window where you pick the rocks you're mining, a confirmation popup when you start, and timed auto-sell that sells only the ores those rocks drop.
+This is an auto-mining, auto-selling and ore-detection macro for Roblox **The Forge**. It reads the screen with Windows' built-in OCR and sends ordinary mouse and keyboard input. It doesn't inject anything into the game.
 
-## Install (Windows)
-1. Install Python 3.10 or newer, then run `pip install -r requirements.txt`.
-2. There's nothing extra to install for OCR. The macro uses Windows' built-in text recognition to read ore pickup popups and the seller's item list. It needs an English language pack, which most Windows installs already have. If the Log tab says OCR is unavailable, add English under Settings > Time & language > Language. Tesseract is still supported as a fallback: `pip install pytesseract` and set "OCR engine" to `tesseract`.
-3. Run `python forge_macro.py`. To build an exe instead, run `build_exe.bat` and use `dist\ForgeMacro.exe`.
+## Install
+Download `ForgeMacro-windows.zip` from the [latest release](../../releases/latest), extract it, and run `ForgeMacro.exe`. Windows may warn you about an unsigned app: click **More info**, then **Run anyway**. After that, the app updates itself from the **Updates** tab.
 
-Run Roblox in windowed mode or fullscreen at a fixed resolution. Don't move or resize the window after you've set things up.
+Running from source: `pip install -r requirements.txt`, then `python forge_macro.py`.
 
-## Hotkeys
-| Key | Action |
-|-----|--------|
-| **F1** | Opens the confirmation popup. Pressing F1 again (or clicking Start) starts the macro. Pressing F1 while it runs pauses it. |
-| **F8** | Emergency stop: pauses the macro and releases every key and mouse button |
-| F9 | Marks a corner during setup |
-| F7 | Stops a walk recording |
+OCR needs an English language pack, which most Windows installs already have. If the macro says OCR is unavailable, add English under Settings > Time & language > Language.
 
-## Tabs
-- **Rocks & Selling**: tick the rocks you're mining. The right side lists every ore those rocks drop, and each of them gets sold. Untick any ore you want to keep (for example, rare ones you plan to forge with).
-- **Settings**: the sell timer, swing timing, pickaxe key, rare-ore alerts and Discord webhook.
-- **Setup**: do steps 1–7 once. They cover the pickup popup region, the walks to and from the seller, the seller's item-list region, and images of the Sell, Confirm and Close buttons.
-- **Log**: everything the macro does, including each pickup and each sale.
+## Use
+1. Go to **Rocks & Selling** and tick the rocks you're mining. The right side lists every ore those rocks drop, and each of them gets sold. Untick any ore you want to keep.
+2. Stand at your rocks with the pickaxe slot (hotbar **2** by default) and press **F1**. A confirmation popup shows your rocks, the ores it will sell and your settings. Press **F1** again or click **Start**.
+3. **F1** pauses, and **F8** stops immediately and releases every key.
 
-## How auto-sell works
-Every N minutes (timer only), the macro does this:
-1. Walks to the seller and presses E.
-2. Reads the seller's item list and clicks only ores in your sell list, scrolling through the list up to `scroll_pages` times.
-3. Clicks Sell (and Confirm, if you captured it), closes the menu and walks back.
+No setup is required. To check things work before a long run, the **Setup** tab has a sell dry run, a rock and pickup detection test, and a screen-text dump.
 
-Two settings depend on how the sell menu works:
-- `select_then_sell` (the default): you select several ores, then press Sell once.
-- `per_ore`: the macro presses Sell after each ore.
-
-If the ore names in the sell menu are hard to read, set "Find ores in sell list by" to `template`. Then capture an image of each ore with the Setup tab's "Capture ore image" button.
+## What it does
+- **Mines** by holding left click in bursts.
+- **Reads the rock label** above the rock (for example "Hana Pebble 12,600 HP"). If no rock is in front of you, or the rock's HP stops dropping, it repositions. If it can't read labels, it falls back to "no ore for N seconds".
+- **Sells through the inventory.** It presses T, clicks SELL and opens the **Ores** tab. Then it searches each ore on your sell list, clicks that exact tile, and clicks **Sell**. Ores you don't have are skipped. Kept ores and anything not on the list are never touched.
+- **Sells on a timer** (every 10 minutes by default), and also **right away when the stash is full**. It detects the full stash from the red "You have filled all the available slots" message. If the stash is full and nothing in it can be sold, the macro stops and alerts you.
+- **Counts ore pickups** from the bottom-left feed, logs them to `logs/ores.csv`, and beeps (with an optional Discord message) on rare ores.
 
 ## Rock data
-`rocks.json` maps each rock to the ores it drops, covering 23 rocks across Stonewake's Cross, Forgotten Kingdom, Goblin Cave, Frostspire Expanse and Raven Cave. If the game updates, edit it directly. To show a rock icon next to a rock's name, put `images/rocks/<Rock Name>.png` in the folder.
+`rocks.json` maps each rock to the ores it drops. It covers 29 rocks: Stonewake's Cross, Forgotten Kingdom, Goblin Cave, Frostspire Expanse, Raven Cave, and Crimson Sakura (Bamboo and Holy Tree rocks). If the game adds rocks, edit the file. Updates also refresh it.
+
+## Updates and releases
+The **Updates** tab checks this repo's latest release, and also checks on startup. **Update now** downloads the new version and restarts. Your settings are kept, and new settings get their default values.
+
+To publish a new version, bump `VERSION` in `forge_macro.py`, push, and create a release with the tag `vX.Y.Z`. GitHub Actions tests Windows OCR, builds the exe and attaches it to the release.
 
 Note: using macros in Roblox can break the game's or Roblox's rules. Use it at your own risk.
-
-## Updates
-The **Updates** tab checks this repo's latest GitHub release. It also checks on startup, and you can turn that off. **Update now** downloads the new version and restarts the macro. Your config, recorded paths, captured images and logs are kept, and any new settings are added with their default values.
-
-**Publishing a new version:** bump `VERSION` in `forge_macro.py`, commit, then push a matching tag (`git tag v2.2.0 && git push origin v2.2.0`). GitHub Actions builds `ForgeMacro.exe` on Windows and publishes the release with `ForgeMacro.exe`, `ForgeMacro-source.zip` and `ForgeMacro-windows.zip`.

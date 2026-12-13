@@ -32,6 +32,23 @@ jobs:
               print("OCR read:", lines)
               m = fm.OreMatcher(fm.RockDB().all_ores())
               assert any(m.match(t) == "Lapis Lazuli" for t, _ in lines), "Windows OCR did not read the test text"
+              # rock label + stash-full message, read through the real code paths (warn only)
+              F = cv2.FONT_HERSHEY_SIMPLEX
+              img = np.full((800, 1200, 3), (70, 80, 90), np.uint8)
+              cv2.putText(img, "Hana Pebble", (520, 200), F, 0.7, (255, 255, 255), 2)
+              cv2.putText(img, "12,600 HP", (700, 200), F, 0.7, (255, 255, 255), 2)
+              cv2.putText(img, "You have filled all the available slots", (6, 640), F, 0.42, (60, 60, 230), 1)
+              fm.grab = lambda region=None: img.copy() if region is None else img[region[1]:region[1]+region[3], region[0]:region[0]+region[2]].copy()
+              fm.roblox_rect = lambda: [0, 0, 1200, 800]
+              cfg = fm.load_config()
+              rock = fm.RockWatcher(cfg, fm.RockDB(), fm.Stats()).scan()
+              print("Rock label read:", rock)
+              if rock[0] != "Hana Pebble": print("::warning::rock label test did not read Hana Pebble")
+              det = fm.OreDetector(cfg, fm.RockDB().all_ores(), lambda o, n: None); full = []
+              det.on_full = lambda: full.append(1)
+              det.read_frame(fm.grab(det.current_region()))
+              print("Popup lines:", det.last_lines, "stash full detected:", bool(full))
+              if not full: print("::warning::stash-full test did not trigger")
           else:
               print("Runner has no OCR language pack; skipped OCR read test")
       - name: Build exe

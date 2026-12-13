@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.2.2"
+VERSION = "2.3.0"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -218,7 +218,7 @@ def win_ocr_available():
 
 
 def _win_ocr_raw(img, scale):
-    """Returns list of (text, (x1, y1, x2, y2)) per line, coords in *img* pixels."""
+    """[(line_text, (x1, y1, x2, y2), [(word, box), ...])] with coords in *img* pixels."""
     import asyncio
     from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
     from winrt.windows.storage.streams import DataWriter
@@ -243,12 +243,14 @@ def _win_ocr_raw(img, scale):
     result = asyncio.run(run())
     out = []
     for line in result.lines:
-        xs, ys, xe, ye = [], [], [], []
+        words = []
         for word in line.words:
             r = word.bounding_rect
-            xs.append(r.x); ys.append(r.y); xe.append(r.x + r.width); ye.append(r.y + r.height)
-        if xs:
-            out.append((line.text, (min(xs) / scale, min(ys) / scale, max(xe) / scale, max(ye) / scale)))
+            words.append((word.text, (r.x / scale, r.y / scale, (r.x + r.width) / scale, (r.y + r.height) / scale)))
+        if words:
+            box = (min(b[0] for _, b in words), min(b[1] for _, b in words),
+                   max(b[2] for _, b in words), max(b[3] for _, b in words))
+            out.append((line.text, box, words))
     return out
 
 
@@ -264,11 +266,13 @@ def _tess_raw(img, dark_text, psm):
             continue
         key = (d["block_num"][i], d["par_num"][i], d["line_num"][i])
         x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
-        L = lines.setdefault(key, [[], x, y, x + w, y + h])
-        L[0].append(word)
-        L[1], L[2] = min(L[1], x), min(L[2], y)
-        L[3], L[4] = max(L[3], x + w), max(L[4], y + h)
-    return [(" ".join(wd), (x1 / 2, y1 / 2, x2 / 2, y2 / 2)) for wd, x1, y1, x2, y2 in lines.values()]
+        lines.setdefault(key, []).append((word, (x / 2, y / 2, (x + w) / 2, (y + h) / 2)))
+    out = []
+    for words in lines.values():
+        box = (min(b[0] for _, b in words), min(b[1] for _, b in words),
+               max(b[2] for _, b in words), max(b[3] for _, b in words))
+        out.append((" ".join(w for w, _ in words), box, words))
+    return out
 
 
 OCR_ENGINE = {"name": "windows"}  # set from config at startup
@@ -285,13 +289,97 @@ def ocr_status():
     return False, f"Windows OCR unavailable: {_win_ocr['error']}"
 
 
-def ocr_lines(img, dark_text=False, psm=11):
-    """OCR -> list of (text, (cx, cy)) line centers in *img* pixel coords."""
+def ocr_full(img, scale=1.0, dark_text=False, psm=11):
+    """[(line_text, box, words)] in *img* pixel coords (box = x1, y1, x2, y2)."""
     if OCR_ENGINE["name"] == "tesseract":
-        raw = _tess_raw(img, dark_text, psm)
-    else:
-        raw = _win_ocr_raw(img, 2.0)
-    return [(t, (int((x1 + x2) / 2), int((y1 + y2) / 2))) for t, (x1, y1, x2, y2) in raw]
+        return _tess_raw(img, dark_text, psm)
+    return _win_ocr_raw(img, scale)
+
+
+def ocr_lines(img, dark_text=False, psm=11, scale=2.0):
+    """OCR -> list of (text, (cx, cy)) line centers in *img* pixel coords."""
+    return [(t, (int((b[0] + b[2]) / 2), int((b[1] + b[3]) / 2))) for t, b, _ in ocr_full(img, scale, dark_text, psm)]
+
+
+def norm_name(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def same_name(text, name, cutoff=0.86):
+    a, b = norm_name(text), norm_name(name)
+    if not a or not b:
+        return False
+    if a == b or (b in a and len(a) - len(b) <= 3):  # stray OCR characters around the name
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= cutoff
+
+
+def roblox_rect():
+    """[x, y, w, h] of Roblox's game area on screen (falls back to the primary monitor)."""
+    if sys.platform == "win32":
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, "Roblox")
+        if hwnd:
+            from ctypes import wintypes
+            rc, pt = wintypes.RECT(), wintypes.POINT(0, 0)
+            u.GetClientRect(hwnd, ctypes.byref(rc))
+            u.ClientToScreen(hwnd, ctypes.byref(pt))
+            if rc.right > 100 and rc.bottom > 100:
+                return [pt.x, pt.y, rc.right, rc.bottom]
+    with mss.mss() as sct:
+        m = sct.monitors[1]
+        return [m["left"], m["top"], m["width"], m["height"]]
+
+
+def frac_region(frac):
+    """Region given as fractions [fx, fy, fw, fh] of the Roblox window -> screen pixels."""
+    x, y, w, h = roblox_rect()
+    return [int(x + frac[0] * w), int(y + frac[1] * h), max(10, int(frac[2] * w)), max(10, int(frac[3] * h))]
+
+
+class Screen:
+    """One OCR snapshot of a screen region; every box is in screen coordinates."""
+
+    def __init__(self, region=None, scale=1.0):
+        self.region = region or roblox_rect()
+        self.img = grab(self.region)
+        ox, oy = self.region[0], self.region[1]
+        sh = lambda b: (b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy)
+        self.lines = [(t, sh(b), [(w, sh(wb)) for w, wb in ws]) for t, b, ws in ocr_full(self.img, scale)]
+
+    def words(self):
+        return [w for _, _, ws in self.lines for w in ws]
+
+    def has(self, phrase):
+        p_ = phrase.lower()
+        return any(p_ in t.lower() for t, _, _ in self.lines)
+
+    def find_words(self, text, case=True):
+        """Words equal to *text* -> list of boxes (case-sensitive by default)."""
+        f = (lambda w: w == text) if case else (lambda w: w.lower() == text.lower())
+        return [b for w, b in self.words() if f(w.strip(".,:;!|"))]
+
+    def find_line(self, phrase):
+        return [(t, b) for t, b, _ in self.lines if phrase.lower() in t.lower()]
+
+    def dump(self):
+        return [t for t, _, _ in self.lines]
+
+
+SELL_SIGNS = ("Sell Items", "ell Items", "Select matching", "Hover over", "Picked items", "SELECTED")
+STASH_SIGNS = ("Personal Stash", "CRAFT", "Equipments", "Mastery", "Sells For", "Forge Power")
+
+
+def sell_open(sc):
+    return any(sc.has(s) for s in SELL_SIGNS)
+
+
+def stash_open(sc):
+    return not sell_open(sc) and any(sc.has(s) for s in STASH_SIGNS)
+
+
+def center(b):
+    return (int((b[0] + b[2]) / 2), int((b[1] + b[3]) / 2))
 
 
 def roblox_focused():
@@ -340,6 +428,7 @@ class OreDetector:
         self.matcher = OreMatcher(names)
         OCR_ENGINE["name"] = d.get("ocr_engine", "windows")
         self.on_ore = on_ore
+        self.on_full = None
         self.history = deque()
         self.stop_evt = threading.Event()
         self.templates = {}
@@ -355,6 +444,7 @@ class OreDetector:
 
     def read_frame(self, img):
         found = Counter()
+        self.last_lines = []
         if self.method == "template":
             thr = self.cfg["detection"]["template_threshold"]
             for ore, tpl in self.templates.items():
@@ -364,6 +454,11 @@ class OreDetector:
         else:
             for line, _ in ocr_lines(img, self.cfg["detection"].get("dark_text", False), psm=6):
                 line = line.strip()
+                self.last_lines.append(line)
+                if "available slots" in line.lower() or "filled all" in line.lower():
+                    if self.on_full:
+                        self.on_full()
+                    continue
                 if len(line) < 3:
                     continue
                 ore = self.matcher.match(line)
@@ -383,18 +478,76 @@ class OreDetector:
         self.history.append((now_t, frame))
         return new
 
+    def current_region(self):
+        return self.region or frac_region(self.cfg["detection"]["popup_region_frac"])
+
     def run(self):
-        if not self.region:
-            log("Ore popup region not set (Setup tab) - pickup detection idle.")
-            return
         while not self.stop_evt.is_set():
             t = time.monotonic()
             try:
-                for ore, n in self.diff(t, self.read_frame(grab(self.region))).items():
+                for ore, n in self.diff(t, self.read_frame(grab(self.current_region()))).items():
                     self.on_ore(ore, n)
             except Exception as e:
                 log(f"Detector error: {e}")
             self.stop_evt.wait(max(0.0, self.interval - (time.monotonic() - t)))
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        self.stop_evt.set()
+
+
+class RockWatcher:
+    """
+    Reads the rock name + HP label above rocks ("Hana Pebble  12,600 HP") near the screen
+    center, so the macro knows what it's mining and whether the rock is still taking damage.
+    """
+
+    def __init__(self, cfg, db, stats):
+        self.cfg, self.stats = cfg, stats
+        self.matcher = OreMatcher(list(db.drops))
+        self.stop_evt = threading.Event()
+
+    def scan(self):
+        frac = self.cfg["mining"]["rock_label_region_frac"]
+        region = frac_region(frac)
+        sc = Screen(region, scale=2.0)
+        cx, cy = region[0] + region[2] / 2, region[1] + region[3] / 2
+        words = sc.words()
+        best = None
+        for w, b in words:
+            if w.strip(".,:") not in ("HP", "Hp", "hp"):
+                continue
+            h = b[3] - b[1]
+            row = sorted([(ww, bb) for ww, bb in words
+                          if abs((bb[1] + bb[3]) / 2 - (b[1] + b[3]) / 2) < 0.7 * h and bb[2] <= b[0] + 2
+                          and b[0] - bb[2] < 40 * h], key=lambda t: t[1][0])
+            hp, name_words = None, []
+            for ww, bb in row:
+                digits = re.sub(r"[,\.\s]", "", ww)
+                if digits.isdigit():
+                    hp = int(digits)
+                else:
+                    name_words.append(ww)
+            name = " ".join(name_words).strip()
+            if not name:
+                continue
+            rock = self.matcher.match(name) or name
+            d = (b[0] - cx) ** 2 + (b[1] - cy) ** 2
+            if best is None or d < best[0]:
+                best = (d, rock, hp)
+        return (best[1], best[2]) if best else (None, None)
+
+    def run(self):
+        while not self.stop_evt.is_set():
+            t = time.monotonic()
+            try:
+                rock, hp = self.scan()
+                self.stats.see_rock(rock, hp)
+            except Exception as e:
+                log(f"Rock label error: {e}")
+            self.stop_evt.wait(max(0.0, self.cfg["mining"]["rock_scan_seconds"] - (time.monotonic() - t)))
 
     def start(self):
         threading.Thread(target=self.run, daemon=True).start()
@@ -412,6 +565,10 @@ class Stats:
         self.start = time.monotonic()
         self.last_ore_time = time.monotonic()
         self.lock = threading.Lock()
+        self.rock, self.rock_hp = None, None
+        self.rock_seen = time.monotonic()
+        self.hp_changed = time.monotonic()
+        self.stash_full_at = 0.0
         self.csv_path = LOG_DIR / "ores.csv"
         if not self.csv_path.exists():
             with open(self.csv_path, "w", newline="") as f:
@@ -428,6 +585,21 @@ class Stats:
         if rare:
             self.alert(ore, n)
 
+    def see_rock(self, rock, hp):
+        now = time.monotonic()
+        if rock is None:
+            return
+        if rock != self.rock or hp is None or self.rock_hp is None or hp < self.rock_hp:
+            self.hp_changed = now  # new rock, or HP went down = we're hitting it
+        if rock != self.rock:
+            log(f"Mining: {rock}" + (f" ({hp:,} HP)" if hp else ""))
+        self.rock, self.rock_hp, self.rock_seen = rock, hp, now
+
+    def stash_full(self):
+        if time.monotonic() - self.stash_full_at > 10:
+            log("Stash is full.")
+        self.stash_full_at = time.monotonic()
+
     def alert(self, ore, n):
         if sys.platform == "win32":
             try:
@@ -439,7 +611,7 @@ class Stats:
         if url:
             def send():
                 try:
-                    body = json.dumps({"content": f"Rare ore: **{ore}** x{n}"}).encode()
+                    body = json.dumps({"content": f"Rare ore: **{ore}** x{n}" if n else f"Forge Macro: {ore}"}).encode()
                     req = urllib.request.Request(url, data=body, headers={
                         "Content-Type": "application/json", "User-Agent": "ForgeMacro"})
                     urllib.request.urlopen(req, timeout=8)
@@ -483,6 +655,9 @@ class Macro:
         self.running = threading.Event()
         self.dead = threading.Event()
         self.detector = OreDetector(cfg, db.all_ores() + cfg.get("extra_ores", []), stats.add)
+        self.detector.on_full = stats.stash_full
+        self.rocks = RockWatcher(cfg, db, stats)
+        self.dry_run = False
         self.held_keys = set()
         self.mouse_down = False
         self.next_sell = None
@@ -580,76 +755,150 @@ class Macro:
         self.release_all()
         return True
 
-    # --- selective selling
-    def locate_sell_ores(self, wanted):
-        """Find wanted ores in the seller's item list -> [(ore, x, y)] screen coords."""
-        s = self.cfg["sell"]
-        region = s["list_region"]
-        img = grab(region)
-        ox, oy = screen_origin(region)
-        hits = []
-        if s["find_by"] == "template":
-            for ore in wanted:
-                f = BASE / "templates" / "sell_ores" / f"{ore}.png"
-                if f.exists():
-                    pos = find_on_screen(f, s["template_threshold"], region, img)
-                    if pos:
-                        hits.append((ore, *pos))
-        else:
-            seen = set()
-            for text, (cx, cy) in ocr_lines(img, s.get("dark_text", False)):
-                ore = self.matcher.match(text)
-                if ore in wanted and ore not in seen:  # exact known-ore match only
-                    seen.add(ore)
-                    hits.append((ore, ox + cx, oy + cy))
-        return hits
+    # --- selling through the inventory: T -> SELL -> Ores tab -> search each ore -> Sell
+    def ui_wait_for(self, pred, timeout=4.0):
+        """Poll OCR of the Roblox window until pred(screen) is true. Returns the Screen or None."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            sc = Screen()
+            if pred(sc):
+                return sc
+            if not self.wait(0.3):
+                return None
+        return None
 
-    def click_sell_button(self):
-        s = self.cfg["sell"]
-        ok = self.click_template({"file": s["sell_button"], "timeout": 4, "after": 0.6})
-        if s.get("confirm_button"):
-            self.click_template({"file": s["confirm_button"], "timeout": 2,
-                                 "optional": True, "after": 0.6})
-        return ok
+    def type_text(self, text):
+        pdi.keyDown("ctrl"); pdi.press("a"); pdi.keyUp("ctrl")
+        pdi.press("backspace")
+        pdi.typewrite(text.lower(), interval=self.cfg["sell"].get("type_interval", 0.03))
+
+    def close_menus(self):
+        key = self.cfg["sell"]["inventory_key"]
+        for _ in range(4):
+            sc = Screen()
+            if sell_open(sc):
+                rx, ry, rw, rh = sc.region
+                xs = [b for b in sc.find_words("X", case=False) if b[1] < ry + rh * 0.25 and b[0] > rx + rw * 0.5]
+                if xs:
+                    roblox_click(*center(max(xs, key=lambda b: b[0])))
+                else:
+                    pdi.press(key)
+            elif stash_open(sc):
+                pdi.press(key)
+            else:
+                return True
+            if not self.wait(0.6):
+                return False
+        return False
 
     def sell(self):
         s = self.cfg["sell"]
-        wanted = set(self.sell_ores)
-        log(f"Selling ({len(wanted)} ore types eligible)...")
+        wanted = list(self.sell_ores)
+        log(f"Selling ({len(wanted)} ore types eligible){' [DRY RUN]' if self.dry_run else ''}...")
         self.release_all()
-        if not self.run_steps(s["open_steps"]):
-            log("Couldn't reach/open the seller - skipping this sell.")
-            return False
-        if not s.get("list_region"):
-            log("Sell list region not set (Setup tab) - can't pick ores. Closing.")
-            self.run_steps(s["close_steps"])
-            return False
+        if not self.wait(0.3):
+            return 0
 
-        clicked = []
-        for page in range(s["scroll_pages"] + 1):
+        # 1) open the inventory
+        sc = Screen()
+        if not (stash_open(sc) or sell_open(sc)):
+            pdi.press(s["inventory_key"])
+            sc = self.ui_wait_for(lambda x: stash_open(x) or sell_open(x))
+            if not sc:
+                log(f"Inventory didn't open (pressed '{s['inventory_key']}'). Skipping this sell.")
+                return 0
+
+        # 2) SELL button -> Sell Items window
+        if not sell_open(sc):
+            btn = sorted(sc.find_words("SELL"), key=lambda b: b[1])
+            craft = sorted(sc.find_words("CRAFT"), key=lambda b: b[1])
+            if btn:
+                target = center(btn[0])
+            elif craft:  # SELL sits just left of CRAFT
+                b = craft[0]
+                target = (int(center(b)[0] - 2.0 * (b[2] - b[0])), center(b)[1])
+            else:
+                log("Couldn't find the SELL button in the inventory. Visible text: " + " | ".join(sc.dump()[:12]))
+                self.close_menus()
+                return 0
+            roblox_click(*target)
+            sc = self.ui_wait_for(sell_open)
+            if not sc:
+                log("Sell window didn't open.")
+                self.close_menus()
+                return 0
+
+        # 3) Ores tab
+        ores_tab = [b for w, b in sc.words() if w.upper().startswith("ORES") and w.isupper()]
+        if ores_tab:
+            roblox_click(*center(min(ores_tab, key=lambda b: b[1])))
+            if not self.wait(s["step_delay"]):
+                return 0
+        else:
+            log("Couldn't find the ORES tab - continuing on the current tab.")
+        sc = Screen()
+        search = sc.find_words("Search")
+        if not search:
+            log("Couldn't find the Search box in the sell window.")
+            self.close_menus()
+            return 0
+        search = min(search, key=lambda b: b[1])
+        sx, sy = center(search)
+        search_x = sx + int((search[3] - search[1]) * 3)  # click inside the box, right of the placeholder
+
+        # 4) search each ore and click its exact tile
+        picked = []
+        for ore in wanted:
             if not self.running.is_set():
-                return False
-            for ore, x, y in self.locate_sell_ores(wanted - set(clicked)):
-                roblox_click(x, y)
-                clicked.append(ore)
-                if not self.wait(s["click_delay"]):
-                    return False
-                if s["mode"] == "per_ore":  # game sells one selected stack at a time
-                    self.click_sell_button()
-            if set(clicked) >= wanted:
-                break
-            r = s["list_region"]
-            pdi.moveTo(r[0] + r[2] // 2, r[1] + r[3] // 2)
-            mouse.Controller().scroll(0, s["scroll_amount"])
-            if not self.wait(0.5):
-                return False
+                return 0
+            roblox_click(search_x, sy)
+            self.type_text(ore)
+            if not self.wait(s["step_delay"]):
+                return 0
+            sc = Screen()
+            hover = sc.find_line("Hover over")
+            bottom = hover[0][1][1] if hover else sc.region[1] + sc.region[3] * 0.85
+            tiles = [(t, b) for t, b, _ in sc.lines
+                     if search[3] < b[1] < bottom and same_name(t, ore)
+                     and not any(same_name(t, o) and len(norm_name(o)) > len(norm_name(ore))
+                                 for o in self.matcher.lower.values())]
+            if not tiles:
+                continue  # none of this ore in the stash
+            t, b = min(tiles, key=lambda tb: (tb[1][1], tb[1][0]))
+            h = b[3] - b[1]
+            roblox_click(center(b)[0], int(b[3] + 2.0 * h))  # tile icon sits just under its name
+            picked.append(ore)
+            if not self.wait(s["click_delay"]):
+                return 0
 
-        if clicked and s["mode"] == "select_then_sell":
-            self.click_sell_button()
-        log("Sold: " + (", ".join(clicked) if clicked else "nothing matching was in the list"))
-        for o in clicked:
-            self.stats.sold[o] += 1
-        return self.run_steps(s["close_steps"])
+        roblox_click(search_x, sy)
+        self.type_text("")
+        self.wait(s["step_delay"])
+        sc = Screen()
+        sel = re.search(r"S?ELECTED\s*(\d+)", " ".join(sc.dump()), re.I)
+        log(f"Picked {len(picked)}: {', '.join(picked) or 'nothing'}"
+            + (f" (game shows SELECTED {sel.group(1)})" if sel else ""))
+
+        # 5) Sell (+ confirm if the game asks)
+        if picked and not self.dry_run:
+            sell_btn = [b for w, b in sc.words() if w == "Sell"]
+            if sell_btn:
+                roblox_click(*center(max(sell_btn, key=lambda b: b[1])))
+                self.wait(0.8)
+                conf = Screen()
+                for word in ("Confirm", "Yes", "CONFIRM", "YES"):
+                    hits = conf.find_words(word)
+                    if hits:
+                        roblox_click(*center(hits[0]))
+                        self.wait(0.6)
+                        break
+                log("Sold.")
+                for o in picked:
+                    self.stats.sold[o] += 1
+            else:
+                log("Couldn't find the Sell button.")
+        self.close_menus()
+        return len(picked)
 
     def equip(self):
         k = self.cfg["mining"].get("equip_key")
@@ -658,11 +907,24 @@ class Macro:
             self.wait(0.3)
 
     # --- main loop
+    def reposition(self, why):
+        log(f"{why} - repositioning.")
+        self.release_all()
+        self.run_steps(self.cfg["mining"]["reposition_steps"])
+        now = time.monotonic()
+        self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = now
+
     def loop(self):
         m, s = self.cfg["mining"], self.cfg["sell"]
         self.next_sell = time.monotonic() + s["every_minutes"] * 60
+        last_sell_end, empty_full_sells = 0.0, 0
         last_summary = time.monotonic()
-        self.stats.last_ore_time = time.monotonic()
+        now = time.monotonic()
+        self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = now
+        selected = set(self.cfg.get("rocks_selected", []))
+        warned_rock, label_warned = None, False
+        loop_start = time.monotonic()
+        self.stats.rock, self.stats.rock_hp = None, None  # label checks start once a label is read
         self.equip()
         while self.running.is_set() and not self.dead.is_set():
             pdi.mouseDown(); self.mouse_down = True
@@ -670,35 +932,64 @@ class Macro:
             pdi.mouseUp(); self.mouse_down = False
             if not ok or not self.wait(m["release_seconds"]):
                 break
+            now = time.monotonic()
 
-            if s["enabled"] and self.sell_ores and time.monotonic() >= self.next_sell:
-                self.sell()
+            # --- selling: on the timer, or right away when the stash fills up
+            full = (s.get("when_stash_full", True) and self.stats.stash_full_at > last_sell_end
+                    and now - last_sell_end > 45)
+            if s["enabled"] and self.sell_ores and (now >= self.next_sell or full):
+                if full:
+                    log("Stash full - selling now.")
+                n = self.sell()
                 self.equip()
-                self.next_sell = time.monotonic() + s["every_minutes"] * 60
-                self.stats.last_ore_time = time.monotonic()
+                last_sell_end = time.monotonic()
+                self.next_sell = last_sell_end + s["every_minutes"] * 60
+                self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = last_sell_end
+                empty_full_sells = empty_full_sells + 1 if (full and n == 0) else 0
+                if empty_full_sells >= 2:
+                    log("Stash is full and nothing in it is on your sell list - stopping the macro.")
+                    self.stats.alert("Stash full (nothing sellable)", 0)
+                    break
+                continue
 
-            if time.monotonic() - self.stats.last_ore_time > m["no_ore_timeout_seconds"]:
-                log("No ore for a while - repositioning.")
-                self.run_steps(m["reposition_steps"])
-                self.stats.last_ore_time = time.monotonic()
+            # --- is there still a rock, and is it taking damage?
+            if self.stats.rock and self.stats.rock != warned_rock and selected and self.stats.rock not in selected:
+                log(f"Note: you're mining {self.stats.rock}, which isn't in your selected rocks - "
+                    "its ores won't be sold unless you tick it.")
+                warned_rock = self.stats.rock
+            if m.get("rock_label_check", True) and self.stats.rock is None and not label_warned \
+                    and now - loop_start > 40:
+                log("Haven't been able to read a rock name/HP label yet - using the no-ore timer instead.")
+                label_warned = True
+            if m.get("rock_label_check", True) and self.stats.rock is not None:
+                if now - self.stats.rock_seen > m["no_rock_seconds"]:
+                    self.reposition("No rock in front of you")
+                    continue
+                if now - self.stats.hp_changed > m["hp_stall_seconds"]:
+                    self.reposition(f"{self.stats.rock or 'Rock'} HP isn't dropping")
+                    continue
+            if now - self.stats.last_ore_time > m["no_ore_timeout_seconds"]:
+                self.reposition("No ore for a while")
 
-            if time.monotonic() - last_summary > 60:
+            if now - last_summary > 60:
                 log("STATS " + self.stats.summary())
-                last_summary = time.monotonic()
+                last_summary = now
         self.release_all()
 
-    def start(self):
+    def start(self, body_fn=None):
         self.running.set()
         self.detector.start()
+        self.rocks.start()
 
         def body():
             try:
-                self.loop()
+                (body_fn or self.loop)()
             except Exception as e:
                 log(f"Macro crashed: {e}")
             finally:
                 self.release_all()
                 self.detector.stop()
+                self.rocks.stop()
                 self.running.clear()
                 UI_Q.put("stopped")
         threading.Thread(target=body, daemon=True).start()
@@ -870,6 +1161,12 @@ def apply_update(info):
 class App:
     def __init__(self):
         self.cfg = load_config()
+        if not self.cfg.get("migrated_230"):  # 2.3.0: pickaxe is hotbar 2, popup region auto-detected
+            if self.cfg["mining"].get("equip_key") == "1":
+                self.cfg["mining"]["equip_key"] = "2"
+            self.cfg["detection"]["region"] = None
+            self.cfg["migrated_230"] = True
+            save_config(self.cfg)
         OCR_ENGINE["name"] = self.cfg["detection"].get("ocr_engine", "windows")
         self.db = RockDB()
         self.stats = Stats()
@@ -1005,17 +1302,18 @@ class App:
 
     # ------------------------------------------------ Settings tab
     FIELDS = [
-        ("Sell every (minutes)", ("sell", "every_minutes"), float),
         ("Auto-sell enabled", ("sell", "enabled"), bool),
-        ("Sell UI mode (select_then_sell / per_ore)", ("sell", "mode"), str),
-        ("Find ores in sell list by (ocr / template)", ("sell", "find_by"), str),
-        ("Sell list scroll pages", ("sell", "scroll_pages"), int),
+        ("Sell every (minutes)", ("sell", "every_minutes"), float),
+        ("Also sell when the stash is full", ("sell", "when_stash_full"), bool),
+        ("Inventory key", ("sell", "inventory_key"), str),
+        ("Pickaxe hotbar key", ("mining", "equip_key"), str),
         ("Swing hold (s)", ("mining", "hold_seconds"), float),
         ("Swing release (s)", ("mining", "release_seconds"), float),
+        ("Use rock name/HP label to find rocks", ("mining", "rock_label_check"), bool),
+        ("Reposition when no rock seen for (s)", ("mining", "no_rock_seconds"), float),
+        ("Reposition when rock HP stops dropping for (s)", ("mining", "hp_stall_seconds"), float),
         ("Reposition after no ore for (s)", ("mining", "no_ore_timeout_seconds"), float),
-        ("Pickaxe hotbar key", ("mining", "equip_key"), str),
         ("Pause when Roblox unfocused", ("general", "pause_when_unfocused"), bool),
-        ("Pickup detection (ocr / template)", ("detection", "method"), str),
         ("OCR engine (windows / tesseract)", ("detection", "ocr_engine"), str),
         ("Discord webhook URL (optional)", ("detection", "discord_webhook_url"), str),
         ("Rare ores (comma separated)", ("detection", "rare_ores"), list),
@@ -1060,51 +1358,93 @@ class App:
     def build_setup_tab(self):
         f = ttk.Frame(self.tab_setup)
         f.pack(fill="both", expand=True, padx=10, pady=10)
+        ttk.Label(f, text="Nothing here is required: the macro finds the inventory, Sell window, ore tiles and "
+                          "rock labels by reading the screen. Use these to check it works before a long run.",
+                  wraplength=760, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         mk = self.cfg["hotkeys"]["mark"].upper()
         rows = [
-            ("1. Set ore pickup popup region",
+            ("Test sell (dry run)", self.test_sell,
+             "Switches to Roblox, opens the inventory, picks your sell-list ores, then closes WITHOUT selling."),
+            ("Test rock + pickup detection (toggle)", self.toggle_test,
+             "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
+            ("Read screen text (debug)", self.debug_screen,
+             "Logs everything OCR can read in the Roblox window and saves logs/debug_screen.png."),
+            ("Set ore pickup popup region (optional)",
              lambda: tool_region(("detection", "region"), "ore popup region", "region_preview.png"),
-             f"Hover corners + {mk}. Mine a few ores first so you know where popups show."),
-            ("2. Record walk: mine -> seller", lambda: tool_record("to_seller"),
-             "Stand at your mining spot, walk to Greedy Cey, press F7."),
-            ("3. Record walk: seller -> mine", lambda: tool_record("back_to_mine"),
-             "Walk back to the mining spot, press F7."),
-            ("4. Set seller item-list region",
-             lambda: tool_region(("sell", "list_region"), "sell list region", "sell_list_preview.png"),
-             f"Open the sell menu, then mark the area where ores are listed ({mk})."),
-            ("5. Capture Sell button", lambda: tool_snip("sell_button"), "Snip the Sell button."),
-            ("6. Capture Confirm button (optional)", lambda: tool_snip("confirm"),
-             "Only if selling asks 'Are you sure?'."),
-            ("7. Capture Close button (optional)", lambda: tool_snip("close"), "The X on the sell menu."),
-            ("Capture ore image for sell list (template mode)", self.snip_sell_ore,
-             "Only needed if 'Find ores in sell list by' = template."),
-            ("Test pickup detection (toggle)", self.toggle_test, "Mine by hand and watch the Log tab."),
+             f"Default is the bottom-left feed. Hover corners + {mk} to override."),
+            ("Reset popup region to default", self.reset_popup_region, "Back to the bottom-left feed."),
         ]
-        for i, (label, fn, hint) in enumerate(rows):
-            ttk.Button(f, text=label, width=42,
+        for i, (label, fn, hint) in enumerate(rows, start=1):
+            ttk.Button(f, text=label, width=38,
                        command=lambda fn=fn: threading.Thread(target=fn, daemon=True).start()
                        ).grid(row=i, column=0, sticky="w", pady=4)
             ttk.Label(f, text=hint, foreground="#555").grid(row=i, column=1, sticky="w", padx=8)
 
-    def snip_sell_ore(self):
-        UI_Q.put("ask_sell_ore")
+    def reset_popup_region(self):
+        cfg = load_config()
+        cfg["detection"]["region"] = None
+        save_config(cfg)
+        UI_Q.put("reload")
+        log("Ore popup region reset to the default bottom-left feed.")
+
+    def test_sell(self):
+        if self.running():
+            log("Stop the macro first (F8).")
+            return
+        cfg = load_config()
+        if not sell_list(cfg, self.db):
+            log("Your sell list is empty - tick rocks on the Rocks & Selling tab first.")
+            return
+        m = Macro(cfg, self.db, self.stats)
+        m.dry_run = True
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.5)
+        m.running.set()
+        try:
+            m.sell()
+        finally:
+            m.release_all()
+            m.running.clear()
+        log("Dry run finished.")
+
+    def debug_screen(self):
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.5)
+        ok, msg = ocr_status()
+        if not ok:
+            log(msg)
+            return
+        sc = Screen()
+        cv2.imwrite(str(LOG_DIR / "debug_screen.png"), sc.img)
+        log(f"Roblox window {sc.region}; OCR read {len(sc.lines)} lines:")
+        for t, b, _ in sc.lines:
+            log(f"   {t!r} @ {center(b)}")
 
     def toggle_test(self):
         if self.test_detector:
-            self.test_detector.stop()
+            for d in self.test_detector:
+                d.stop()
             self.test_detector = None
             log("Detection test stopped.")
             return
         cfg = load_config()
         self.stats.cfg = cfg
         det = OreDetector(cfg, self.db.all_ores() + cfg.get("extra_ores", []), self.stats.add)
-        if det.region:
-            img = grab(det.region)
-            cv2.imwrite(str(LOG_DIR / "debug_region.png"), img)
-            cv2.imwrite(str(LOG_DIR / "debug_ocr_input.png"), preprocess_text(img, cfg["detection"]["dark_text"]))
-            log("Detection test running (logs/debug_*.png show what it sees). Click again to stop.")
+        det.on_full = self.stats.stash_full
+        rocks = RockWatcher(cfg, self.db, self.stats)
+        region = det.current_region()
+        cv2.imwrite(str(LOG_DIR / "debug_popup_region.png"), grab(region))
+        cv2.imwrite(str(LOG_DIR / "debug_rock_region.png"), grab(frac_region(cfg["mining"]["rock_label_region_frac"])))
+        log(f"Detection test running ({ocr_status()[1]}). logs/debug_*_region.png show what it watches. "
+            "Click again to stop.")
+        self.stats.rock = None
         det.start()
-        self.test_detector = det
+        rocks.start()
+        self.test_detector = (det, rocks)
 
     # ------------------------------------------------ Log tab
     def build_log_tab(self):
@@ -1217,23 +1557,11 @@ class App:
         errs, warns = [], []
         if not cfg.get("rocks_selected"):
             errs.append("No rocks selected (Rocks & Selling tab).")
-        s = cfg["sell"]
-        if s["enabled"]:
-            if not sell_list(cfg, self.db):
-                warns.append("Every ore is unticked - auto-sell will have nothing to sell.")
-            for st in s["open_steps"] + s["close_steps"]:
-                if st["do"] == "path" and not p(st["file"]).exists():
-                    warns.append(f"Missing walk recording: {st['file']} (Setup tab)")
-            if not s.get("list_region"):
-                warns.append("Sell list region not set (Setup tab, step 4).")
-            if not p(s["sell_button"]).exists():
-                warns.append("Sell button image not captured (Setup tab, step 5).")
-            if s["find_by"] == "ocr" and not ocr_status()[0]:
-                warns.append(ocr_status()[1] + " - can't read the sell list.")
-        if not cfg["detection"].get("region"):
-            warns.append("Ore popup region not set - pickups won't be counted.")
-        elif cfg["detection"]["method"] == "ocr" and not ocr_status()[0]:
-            warns.append(ocr_status()[1] + " - pickups won't be counted.")
+        ok, msg = ocr_status()
+        if not ok:
+            warns.append(msg + " - selling, rock labels and pickup counting need it.")
+        if cfg["sell"]["enabled"] and not sell_list(cfg, self.db):
+            warns.append("Every ore is unticked - auto-sell will have nothing to sell.")
         return errs, warns
 
     def show_confirm(self):
@@ -1263,7 +1591,10 @@ class App:
             lbl.pack(anchor="w")
 
         section("Mining", ", ".join(cfg["rocks_selected"]) or "(none)")
-        sell_txt = (f"Every {cfg['sell']['every_minutes']:g} min — {len(ores)} ore type(s):\n" + ", ".join(ores)
+        when = f"every {cfg['sell']['every_minutes']:g} min" + (" + when the stash is full"
+                                                                 if cfg["sell"].get("when_stash_full", True) else "")
+        sell_txt = (f"Through the inventory ('{cfg['sell']['inventory_key'].upper()}'), {when} — "
+                    f"{len(ores)} ore type(s):\n" + ", ".join(ores)
                     if cfg["sell"]["enabled"] else "Auto-sell OFF")
         section("Auto-sell", sell_txt)
         if cfg.get("keep_ores"):
@@ -1273,7 +1604,8 @@ class App:
         m = cfg["mining"]
         section("Mining settings",
                 f"Swing {m['hold_seconds']:g}s / release {m['release_seconds']:g}s • pickaxe key "
-                f"'{m['equip_key']}' • reposition after {m['no_ore_timeout_seconds']:g}s with no ore\n"
+                f"'{m['equip_key']}' • reposition when no rock for {m['no_rock_seconds']:g}s / HP stalls "
+                f"{m['hp_stall_seconds']:g}s / no ore {m['no_ore_timeout_seconds']:g}s\n"
                 f"Rare-ore alerts: {', '.join(cfg['detection']['rare_ores']) or 'none'}")
         if warns:
             section("Warnings", "\n".join("• " + x for x in warns), "#b36b00")
@@ -1339,7 +1671,6 @@ class App:
             elif ev == "reload":
                 fresh = load_config()
                 self.cfg["detection"]["region"] = fresh["detection"]["region"]
-                self.cfg["sell"]["list_region"] = fresh["sell"]["list_region"]
             elif ev == "ask_sell_ore":
                 ore = simpledialog.askstring("Ore image", "Exact ore name (as in the rock lists):",
                                              parent=self.root)
@@ -1360,6 +1691,8 @@ class App:
         if self.running() and self.macro.next_sell and self.cfg["sell"]["enabled"]:
             secs = max(0, int(self.macro.next_sell - time.monotonic()))
             extra = f" | next sell {secs // 60}:{secs % 60:02d}"
+        if (self.running() or self.test_detector) and self.stats.rock:
+            extra += f" | {self.stats.rock}" + (f" {self.stats.rock_hp:,} HP" if self.stats.rock_hp else "")
         self.status.set(f" {state}{extra} | {self.stats.summary()}")
         self.root.after(100, self.poll)
 
