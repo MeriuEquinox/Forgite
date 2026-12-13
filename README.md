@@ -1,9 +1,12 @@
-# The Forge Macro
+# Forgite
 
-This is an auto-mining, auto-selling and ore-detection macro for Roblox **The Forge**. It reads the screen with Windows' built-in OCR and sends ordinary mouse and keyboard input. It doesn't inject anything into the game.
+<img src="forgite.png" width="72" align="right">
+
+
+**Forgite** is an auto-mining, auto-selling and ore-detection macro for Roblox **The Forge**. It reads the screen with Windows' built-in OCR and sends ordinary mouse and keyboard input. It doesn't inject anything into the game.
 
 ## Install
-Download `ForgeMacro-windows.zip` from the [latest release](../../releases/latest), extract it, and run `ForgeMacro.exe`. Windows may warn you about an unsigned app: click **More info**, then **Run anyway**. After that, the app updates itself from the **Updates** tab.
+Download `Forgite-windows.zip` from the [latest release](../../releases/latest), extract it, and run `Forgite.exe`. Windows may warn you about an unsigned app: click **More info**, then **Run anyway**. After that, the app updates itself from the **Updates** tab.
 
 Running from source: `pip install -r requirements.txt`, then `python forge_macro.py`.
 

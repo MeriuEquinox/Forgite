@@ -32,8 +32,8 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.5.0"
-DEFAULT_REPO = "MeriuEquinox/forge-macro"
+VERSION = "2.6.0"
+DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
 if sys.platform == "win32":
@@ -660,9 +660,9 @@ class Stats:
         if url:
             def send():
                 try:
-                    body = json.dumps({"content": f"Rare ore: **{ore}** x{n}" if n else f"Forge Macro: {ore}"}).encode()
+                    body = json.dumps({"content": f"Rare ore: **{ore}** x{n}" if n else f"Forgite: {ore}"}).encode()
                     req = urllib.request.Request(url, data=body, headers={
-                        "Content-Type": "application/json", "User-Agent": "ForgeMacro"})
+                        "Content-Type": "application/json", "User-Agent": "Forgite"})
                     urllib.request.urlopen(req, timeout=8)
                 except Exception as e:
                     log(f"Webhook failed: {e}")
@@ -1148,8 +1148,8 @@ def tool_record(name):
 
 # ================================================================ updater (GitHub releases)
 # Release layout (made by .github/workflows/release.yml when a tag like v2.1.0 is pushed):
-#   ForgeMacro.exe            - built exe
-#   ForgeMacro-source.zip     - forge_macro.py, rocks.json, config.json (defaults), docs
+#   Forgite.exe / Forgite-source.zip           - current names
+#   ForgeMacro.exe / ForgeMacro-source.zip     - same files under the old names, for pre-2.6 updaters
 # User files (config.json, paths/, templates/, images/, logs/) are never overwritten;
 # new config keys from the release are merged in.
 import io
@@ -1157,7 +1157,7 @@ import os
 import subprocess
 import zipfile
 
-UPDATE_FILES = ("forge_macro.py", "rocks.json", "requirements.txt", "README.md", "build_exe.bat")
+UPDATE_FILES = ("forge_macro.py", "rocks.json", "requirements.txt", "README.md", "build_exe.bat", "forgite.ico")
 
 
 def parse_version(v):
@@ -1165,7 +1165,7 @@ def parse_version(v):
 
 
 def http_get(url, binary=False, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": f"ForgeMacro/{VERSION}",
+    req = urllib.request.Request(url, headers={"User-Agent": f"Forgite/{VERSION}",
                                                "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
@@ -1227,7 +1227,7 @@ def swap_exe_and_restart(new):
 
 
 def pending_exe_update():
-    """A ForgeMacro.new.exe left by an interrupted update, or None."""
+    """A <exe name>.new.exe left by an interrupted update, or None."""
     if not getattr(sys, "frozen", False):
         return None
     exe = Path(sys.executable)
@@ -1248,9 +1248,10 @@ def pending_exe_update():
 def apply_update(info):
     """Downloads and installs the release. Returns a callable that restarts the app."""
     assets = info["assets"]
-    if "ForgeMacro-source.zip" not in assets:
-        raise RuntimeError("Release has no ForgeMacro-source.zip asset.")
-    z = zipfile.ZipFile(io.BytesIO(http_get(assets["ForgeMacro-source.zip"], binary=True)))
+    src_zip = assets.get("Forgite-source.zip") or assets.get("ForgeMacro-source.zip")
+    if not src_zip:
+        raise RuntimeError("Release has no Forgite-source.zip asset.")
+    z = zipfile.ZipFile(io.BytesIO(http_get(src_zip, binary=True)))
     names = {Path(n).name: n for n in z.namelist() if not n.endswith("/")}
 
     # data + new default settings apply to both exe and script installs
@@ -1260,11 +1261,12 @@ def apply_update(info):
         save_config(merged)
 
     if getattr(sys, "frozen", False):
-        if "ForgeMacro.exe" not in assets:
-            raise RuntimeError("Release has no ForgeMacro.exe asset.")
+        exe_url = assets.get("Forgite.exe") or assets.get("ForgeMacro.exe")
+        if not exe_url:
+            raise RuntimeError("Release has no Forgite.exe asset.")
         exe = Path(sys.executable)
         new = exe.with_name(exe.stem + ".new.exe")
-        new.write_bytes(http_get(assets["ForgeMacro.exe"], binary=True, timeout=120))
+        new.write_bytes(http_get(exe_url, binary=True, timeout=120))
         return lambda: swap_exe_and_restart(new)
 
     for fname in UPDATE_FILES:
@@ -1327,6 +1329,23 @@ def _checkbox_images():
         pts = np.array([[s * 0.24, s * 0.52], [s * 0.42, s * 0.70], [s * 0.76, s * 0.32]], np.int32)
         cv2.polylines(img, [pts], False, _bgra("#16130a"), max(2, s // 9), cv2.LINE_AA)
     return _png_image(off), _png_image(hover), _png_image(on)
+
+
+def draw_forgite(img, s):
+    """Forgite logo: an amber faceted ore crystal on a dark stone, painted onto a BGRA canvas of size s."""
+    P = lambda pts: np.array([[x * s, y * s] for x, y in pts], np.int32)
+    cv2.fillPoly(img, [P([(.10, .78), (.30, .62), (.70, .60), (.92, .76), (.80, .92), (.22, .93)])],
+                 _bgra("#3a3f4c"), cv2.LINE_AA)  # stone
+    facets = [([(.50, .06), (.30, .30), (.50, .38)], "#fbbf24"), ([(.50, .06), (.70, .30), (.50, .38)], "#f59e0b"),
+              ([(.30, .30), (.36, .72), (.50, .38)], "#f59e0b"), ([(.70, .30), (.64, .72), (.50, .38)], "#b45309"),
+              ([(.36, .72), (.50, .84), (.64, .72), (.50, .38)], "#d97706")]
+    for pts, col in facets:
+        cv2.fillPoly(img, [P(pts)], _bgra(col), cv2.LINE_AA)
+    cv2.fillPoly(img, [P([(.40, .16), (.47, .10), (.44, .30)])], _bgra("#fde68a"), cv2.LINE_AA)  # glint
+
+
+def forgite_icon(size):
+    return _png_image(draw_forgite, size=size, k=4, pad_right=0)
 
 
 def apply_theme(root):
@@ -1408,6 +1427,10 @@ class App:
             self.cfg["detection"]["region"] = None
             self.cfg["migrated_230"] = True
             save_config(self.cfg)
+        upd = self.cfg.setdefault("update", {})
+        if upd.get("repo", "").lower() in ("meriuequinox/forge-macro", ""):
+            upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
+            save_config(self.cfg)
         if not self.cfg.get("migrated_241"):  # 2.4.1: wait out the ~45s ore respawn before moving
             m = self.cfg["mining"]
             if m.get("no_ore_timeout_seconds", 60) < 60:
@@ -1424,18 +1447,21 @@ class App:
         self.test_detector = None
 
         self.root = tk.Tk()
-        self.root.title(f"The Forge Macro v{VERSION}")
+        self.root.title(f"Forgite v{VERSION}")
         self.update_info = None
         self.root.geometry("640x450")
         self.root.minsize(580, 400)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         apply_theme(self.root)
+        self.icon_small = forgite_icon(20)
+        self.root.iconphoto(True, forgite_icon(64), forgite_icon(32))
         self.migrate_biome()
 
         # header: title, status pill, start/stop
         head = ttk.Frame(self.root, style="Head.TFrame", padding=(12, 8))
         head.pack(fill="x")
-        ttk.Label(head, text="⚒  The Forge Macro", style="Title.TLabel").pack(side="left")
+        ttk.Label(head, image=self.icon_small, style="Title.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(head, text="Forgite", style="Title.TLabel").pack(side="left")
         ttk.Label(head, text=f"  v{VERSION}", style="Ver.TLabel").pack(side="left", pady=(3, 0))
         hk = self.cfg["hotkeys"]
         ttk.Button(head, text=f"Stop  {hk['stop'].upper()}", width=9,
