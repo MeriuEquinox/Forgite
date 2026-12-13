@@ -58,6 +58,18 @@ jobs:
               print("Rock label read:", rock)
               print("Rock region words:", fm.Screen(fm.frac_region(cfg["mining"]["rock_label_region_frac"]), 2.0).words())
               if rock[0] != "Hana Pebble": print("::warning::rock label test did not read Hana Pebble")
+              # hunt scanner: two Corruption Crystal labels (far = small, near = bigger) across the full width
+              img2 = np.full((800, 1200, 3), (40, 20, 60), np.uint8)
+              cv2.putText(img2, "Corruption Crystal", (140, 150), F, 0.42, (255, 255, 255), 1)
+              cv2.putText(img2, "8,500 HP", (300, 150), F, 0.42, (255, 255, 255), 1)
+              cv2.putText(img2, "Corruption Crystal", (760, 260), F, 0.6, (255, 255, 255), 2)
+              cv2.putText(img2, "8,500 HP", (990, 260), F, 0.6, (255, 255, 255), 2)
+              fm.grab = lambda region=None: img2.copy() if region is None else img2[region[1]:region[1]+region[3], region[0]:region[0]+region[2]].copy()
+              cfg.setdefault("rocks_selected", []); cfg.setdefault("hunt", {"scan_region_frac": [0.0, 0.04, 1.0, 0.8]})
+              hl = fm.RockWatcher(cfg, fm.RockDB(), fm.Stats()).labels([0.0, 0.04, 1.0, 0.8])
+              print("Hunt labels read:", [(l["name"], l["hp"], [int(v) for v in l["box"]]) for l in hl])
+              if sum(l["name"] == "Corruption Crystal" for l in hl) < 2: print("::warning::hunt scan read fewer than 2 Corruption Crystal labels")
+              fm.grab = lambda region=None: img.copy() if region is None else img[region[1]:region[1]+region[3], region[0]:region[0]+region[2]].copy()
               det = fm.OreDetector(cfg, fm.RockDB().all_ores(), lambda o, n: None); full = []
               det.on_full = lambda: full.append(1)
               det.read_frame(fm.grab(det.current_region()))

@@ -37,7 +37,8 @@
       0.8,
       0.65
     ],
-    "move_enabled": false
+    "move_enabled": false,
+    "mode": "stand"
   },
   "sell": {
     "enabled": true,
@@ -108,5 +109,31 @@
     "hourly_summary": true,
     "errors": true,
     "screenshots": true
+  },
+  "hunt": {
+    "targets": [
+      "Corruption Crystal"
+    ],
+    "anchor": "Dragon Head Pickaxe",
+    "turn_left": "left",
+    "turn_right": "right",
+    "walk_key": "w",
+    "turn_gain": 0.8,
+    "center_tolerance": 0.06,
+    "scan_region_frac": [
+      0.0,
+      0.04,
+      1.0,
+      0.8
+    ],
+    "probe_min_h": 0.012,
+    "probe_seconds": 1.2,
+    "walk_min": 0.25,
+    "walk_max": 0.9,
+    "max_steps_per_target": 30,
+    "mine_stall_seconds": 8,
+    "spin_seconds": 0.35,
+    "spins_before_anchor": 14,
+    "anchor_arrive_h": 0.02
   }
 }

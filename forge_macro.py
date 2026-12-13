@@ -11,6 +11,7 @@ import datetime as dt
 import difflib
 import json
 import queue
+import random
 import re
 import sys
 import threading
@@ -32,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -618,13 +619,13 @@ class RockWatcher:
         self.stop_evt = threading.Event()
         self.paused = threading.Event()
 
-    def scan(self):
-        frac = self.cfg["mining"]["rock_label_region_frac"]
+    def labels(self, frac, scale=2.0):
+        """Every rock label ("<name> <hp> HP") in a region given as window fractions.
+        Returns dicts: name (resolved), raw, hp (int or None), box (screen coords)."""
         region = frac_region(frac)
-        sc = Screen(region, scale=2.0)
-        cx, cy = region[0] + region[2] / 2, region[1] + region[3] / 2
-        words = sc.words()
-        best = None
+        scale = min(scale, 2600 / max(1, region[2]))  # Windows OCR image size limit
+        words = Screen(region, scale=scale).words()
+        out = []
         for w, b in words:
             if w.strip(".,:").upper() != "HP" and not re.fullmatch(r"[\dOoIl,\.]{2,}HP", w.strip(".,:"), re.I):
                 continue
@@ -633,22 +634,31 @@ class RockWatcher:
             row = sorted([(ww, bb) for ww, bb in words
                           if abs((bb[1] + bb[3]) / 2 - (b[1] + b[3]) / 2) < 0.7 * h and bb[2] <= b[0] + 2
                           and b[0] - bb[2] < 40 * h], key=lambda t: t[1][0])
-            hp, name_words = None, []
+            hp, name_words, xs = None, [], [b]
             for ww, bb in row:
                 v = parse_hp(ww)
                 if v is not None:
                     hp = v
                 elif hp is None:  # name words come before the number
                     name_words.append(ww)
+                xs.append(bb)
             hp = glued if glued is not None else hp
             name = " ".join(name_words).strip()
             if not name:
                 continue
-            rock = self.resolve(name)
-            d = (b[0] - cx) ** 2 + (b[1] - cy) ** 2
-            if best is None or d < best[0]:
-                best = (d, rock, hp)
-        return (best[1], best[2]) if best else (None, None)
+            box = (min(x[0] for x in xs), min(x[1] for x in xs), max(x[2] for x in xs), max(x[3] for x in xs))
+            out.append({"name": self.resolve(name), "raw": name, "hp": hp, "box": box})
+        return out
+
+    def scan(self):
+        frac = self.cfg["mining"]["rock_label_region_frac"]
+        region = frac_region(frac)
+        cx, cy = region[0] + region[2] / 2, region[1] + region[3] / 2
+        labs = self.labels(frac)
+        if not labs:
+            return None, None
+        best = min(labs, key=lambda l: (l["box"][0] - cx) ** 2 + (l["box"][1] - cy) ** 2)
+        return best["name"], best["hp"]
 
     def resolve(self, name):
         """Rock name from (possibly partial) OCR text. 'Crystal' alone becomes 'Floating Crystal' when
@@ -789,6 +799,200 @@ class Notifier:
 
 
 NOTIFY = Notifier()
+
+
+# ================================================================ hunting (rocks that spawn in random spots)
+class Hunter:
+    """
+    Finds target rocks by their "<name> <hp> HP" label, turns the camera to face the closest one
+    (arrow keys), walks to it (W) in short bursts and mines it until its label disappears.
+    Turning self-calibrates from how far the label actually moves. When nothing is in view it spins
+    to look around; after a full spin it walks back toward an anchor label (the Dragon Head Pickaxe
+    in the middle of Corruption's Heart) and looks again.
+    """
+
+    def __init__(self, macro):
+        self.m, self.cfg = macro, macro.cfg
+        self.h = macro.cfg["hunt"]
+        self.targets = [norm_name(t) for t in self.h["targets"]]
+        self.gain = float(self.h.get("turn_gain", 0.8))      # arrow-key seconds per 1.0 of screen-width offset
+        self.flip = False                                    # True if the arrow keys turn the other way
+        self.spins = 0
+        self.steps = 0                                       # approach steps on the current target
+        self.last = None                                     # last target we were going for
+
+    # ---- primitives (swapped out in tests)
+    def win(self):
+        return roblox_rect()
+
+    def look(self):
+        """Target labels as dicts with x (offset from screen center, -0.5..0.5), y, h (fractions of window)."""
+        wx, wy, ww, wh = self.win()
+        out = []
+        for l in self.m.rocks.labels(self.h["scan_region_frac"], scale=2.0):
+            if not self.is_target(l["raw"]) and not self.is_target(l["name"]):
+                continue
+            b = l["box"]
+            out.append(dict(l, x=((b[0] + b[2]) / 2 - wx) / ww - 0.5, y=((b[1] + b[3]) / 2 - wy) / wh,
+                            h=(b[3] - b[1]) / wh))
+        return out
+
+    def find_anchor(self):
+        wx, wy, ww, wh = self.win()
+        sc = Screen(frac_region(self.h["scan_region_frac"]), scale=1.4)
+        a = norm_name(self.h.get("anchor", ""))
+        for t, b, _ in sc.lines:
+            if a and (a[:8] in norm_name(t)):
+                return dict(x=((b[0] + b[2]) / 2 - wx) / ww - 0.5, h=(b[3] - b[1]) / wh)
+        return None
+
+    def hold(self, key, secs):
+        pdi.keyDown(key); self.m.held_keys.add(key)
+        ok = self.m.wait(secs)
+        pdi.keyUp(key); self.m.held_keys.discard(key)
+        return ok
+
+    def swing(self, secs):
+        pdi.mouseDown(); self.m.mouse_down = True
+        ok = self.m.wait(secs)
+        pdi.mouseUp(); self.m.mouse_down = False
+        return ok
+
+    def ore_time(self):
+        return self.m.stats.last_ore_time
+
+    def now(self):
+        return time.monotonic()
+
+    # ---- helpers
+    def is_target(self, name):
+        n = norm_name(name)
+        return bool(n) and any(t in n or (len(n) >= 6 and n in t) or same_name(name, t) for t in self.targets)
+
+    def pick(self, labs):
+        if self.last is not None:  # stick with the one we were going for, if it's still around
+            near = min(labs, key=lambda l: abs(l["x"] - self.last["x"]) + 3 * abs(l["h"] - self.last["h"]))
+            if abs(near["x"] - self.last["x"]) < 0.15:
+                return near
+        return max(labs, key=lambda l: l["h"] - 0.02 * abs(l["x"]))  # biggest label = closest
+
+    def turn(self, x):
+        """Turn the camera so something at screen offset x moves to the center; returns the new offset."""
+        right = (x > 0) != self.flip
+        secs = min(0.6, max(0.03, self.gain * abs(x)))
+        if not self.hold(self.h["turn_right"] if right else self.h["turn_left"], secs):
+            return None
+        self.m.wait(0.15)
+        labs = self.look()
+        if not labs:
+            return None
+        new = min(labs, key=lambda l: abs(l["x"]) + 3 * abs(l["h"] - (self.last or {"h": 0})["h"]))["x"]
+        if abs(new) > abs(x) * 1.1 and (new > 0) == (x > 0):
+            self.flip = not self.flip          # arrow keys turn the other way in this game/camera
+            log(f"  hunt: camera turns the other way - flipping arrow keys")
+        elif (new > 0) != (x > 0) and abs(new) > 0.5 * abs(x):
+            self.gain = max(0.1, self.gain * 0.7)   # overshot
+        elif (new > 0) == (x > 0) and abs(new) > 0.5 * abs(x):
+            self.gain = min(4.0, self.gain * 1.3)   # undershot
+        return new
+
+    # ---- one decision; returns False when the macro should stop
+    def step(self):
+        if not self.m.running.is_set():
+            return False
+        labs = self.look()
+        if not labs:
+            return self.search()
+        self.spins = 0
+        t = self.pick(labs)
+        if self.last is None or abs(t["x"] - self.last["x"]) > 0.15:
+            self.steps = 0
+        self.last = t
+        self.m.stats.see_rock(t["name"], t["hp"])
+        if abs(t["x"]) > self.h["center_tolerance"]:
+            self.turn(t["x"])
+            return True
+        if t["h"] >= self.h["probe_min_h"] and self.probe(t):
+            return self.mine(t)
+        return self.approach(t)
+
+    def probe(self, t):
+        """Swing briefly: if an ore drops or the target's HP goes down, we're in range."""
+        before = self.ore_time()
+        if not self.swing(self.h["probe_seconds"]):
+            return False
+        if self.ore_time() > before:
+            return True
+        labs = self.look()
+        now = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
+        return bool(now and t["hp"] and now["hp"] and now["hp"] < t["hp"])
+
+    def approach(self, t):
+        self.steps += 1
+        if self.steps > self.h["max_steps_per_target"]:
+            log(f"  hunt: can't reach this {t['name']} - jumping/strafing and trying another")
+            self.unstick()
+            self.steps, self.last = 0, None
+            return True
+        far = max(0.0, min(1.0, (self.h["probe_min_h"] * 1.4 - t["h"]) / (self.h["probe_min_h"] * 1.4)))
+        secs = self.h["walk_min"] + (self.h["walk_max"] - self.h["walk_min"]) * far
+        return self.hold(self.h["walk_key"], secs)
+
+    def unstick(self):
+        side = random.choice(("a", "d"))
+        pdi.keyDown(self.h["walk_key"]); pdi.press("space")
+        self.hold(side, 0.5)
+        pdi.keyUp(self.h["walk_key"])
+        self.m.wait(0.2)
+
+    def mine(self, t):
+        log(f"  hunt: mining {t['name']}" + (f" ({t['hp']:,} HP)" if t["hp"] else ""))
+        hp, hp_t = t["hp"], self.now()
+        while self.m.running.is_set():
+            if not self.swing(self.cfg["mining"]["hold_seconds"]):
+                return False
+            labs = self.look()
+            cur = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
+            if cur is None or abs(cur["x"] - t["x"]) > 0.2:
+                log(f"  hunt: {t['name']} done")
+                self.last, self.steps = None, 0
+                return True
+            if cur["hp"] and (hp is None or cur["hp"] < hp):
+                hp, hp_t = cur["hp"], self.now()
+            elif self.now() - hp_t > self.h["mine_stall_seconds"]:
+                log(f"  hunt: {t['name']} HP stopped dropping - moving closer")
+                return True
+            t = cur
+            self.m.stats.see_rock(cur["name"], cur["hp"])
+            if abs(cur["x"]) > self.h["center_tolerance"] * 2.5:
+                self.turn(cur["x"])
+        return False
+
+    def search(self):
+        self.last = None
+        self.spins += 1
+        if self.spins <= self.h["spins_before_anchor"]:
+            return self.hold(self.h["turn_right"] if not self.flip else self.h["turn_left"], self.h["spin_seconds"])
+        self.spins = 0
+        a = self.find_anchor()
+        if not a:
+            log("  hunt: no targets or anchor in view - walking forward a bit")
+            return self.hold(self.h["walk_key"], 1.0)
+        log(f"  hunt: nothing in view - heading back toward {self.h['anchor']}")
+        for _ in range(10):
+            if abs(a["x"]) > self.h["center_tolerance"] * 1.5:
+                self.hold(self.h["turn_right"] if (a["x"] > 0) != self.flip else self.h["turn_left"],
+                          min(0.6, max(0.03, self.gain * abs(a["x"]))))
+            elif a["h"] >= self.h["anchor_arrive_h"]:
+                break
+            else:
+                self.hold(self.h["walk_key"], 0.6)
+            if self.look():
+                break  # a target came into view on the way
+            a = self.find_anchor()
+            if not a:
+                break
+        return True
 
 
 # ================================================================ stats / alerts
@@ -1042,7 +1246,8 @@ class Macro:
             return 0
         finally:
             self.detector.paused.clear()
-            self.rocks.paused.clear()
+            if self.cfg["mining"].get("mode", "stand") != "hunt":
+                self.rocks.paused.clear()
 
     def _sell(self):
         s = self.cfg["sell"]
@@ -1215,13 +1420,22 @@ class Macro:
         warned_rock, label_warned = None, False
         loop_start = time.monotonic()
         self.stats.rock, self.stats.rock_hp = None, None  # label checks start once a label is read
+        hunting = m.get("mode", "stand") == "hunt"
+        hunter = Hunter(self) if hunting else None
+        if hunting:
+            self.rocks.paused.set()  # the hunter reads rock labels itself
+            log(f"Hunt mode: looking for {', '.join(self.cfg['hunt']['targets'])}.")
         self.equip()
         while self.running.is_set() and not self.dead.is_set():
-            pdi.mouseDown(); self.mouse_down = True
-            ok = self.wait(m["hold_seconds"])
-            pdi.mouseUp(); self.mouse_down = False
-            if not ok or not self.wait(m["release_seconds"]):
-                break
+            if hunting:
+                if not hunter.step():
+                    break
+            else:
+                pdi.mouseDown(); self.mouse_down = True
+                ok = self.wait(m["hold_seconds"])
+                pdi.mouseUp(); self.mouse_down = False
+                if not ok or not self.wait(m["release_seconds"]):
+                    break
             now = time.monotonic()
 
             # --- selling: on the timer, or right away when the stash fills up
@@ -1246,7 +1460,7 @@ class Macro:
                 log(f"Note: you're mining {self.stats.rock}, which isn't in your selected rocks - "
                     "its ores won't be sold unless you tick it.")
                 warned_rock = self.stats.rock
-            if m.get("move_enabled", False):  # off by default: stand still and keep mining
+            if m.get("move_enabled", False) and not hunting:  # off by default: stand still and keep mining
                 if m.get("rock_label_check", True) and self.stats.rock is None and not label_warned \
                         and now - loop_start > 40:
                     log("Haven't been able to read a rock name/HP label yet - using the no-ore timer instead.")
@@ -1659,6 +1873,13 @@ class App:
         if upd.get("repo", "").lower() in ("meriuequinox/forge-macro", ""):
             upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
             save_config(self.cfg)
+        self.cfg["mining"].setdefault("mode", "stand")
+        self.cfg.setdefault("hunt", {"targets": ["Corruption Crystal"], "anchor": "Dragon Head Pickaxe",
+                                     "turn_left": "left", "turn_right": "right", "walk_key": "w", "turn_gain": 0.8,
+                                     "center_tolerance": 0.06, "scan_region_frac": [0.0, 0.04, 1.0, 0.8],
+                                     "probe_min_h": 0.012, "probe_seconds": 1.2, "walk_min": 0.25, "walk_max": 0.9,
+                                     "max_steps_per_target": 30, "mine_stall_seconds": 8, "spin_seconds": 0.35,
+                                     "spins_before_anchor": 14, "anchor_arrive_h": 0.02})
         if not self.cfg.get("migrated_270"):  # 2.7.0: webhook options, Floating Crystal ores count as rare
             wh = self.cfg.setdefault("webhook", {})
             for k in ("rare", "hourly_summary", "errors", "screenshots"):
@@ -1772,10 +1993,19 @@ class App:
         top.grid(row=0, column=0, sticky="ew")
         ttk.Label(top, text="Biome", style="H.TLabel").pack(side="left")
         self.biome_var = tk.StringVar(value=self.cfg["biome"])
-        cb = ttk.Combobox(top, textvariable=self.biome_var, values=list(self.db.areas), state="readonly", width=24)
-        cb.pack(side="left", padx=10)
+        cb = ttk.Combobox(top, textvariable=self.biome_var, values=list(self.db.areas), state="readonly", width=14)
+        cb.pack(side="left", padx=(10, 4))
         cb.bind("<<ComboboxSelected>>", lambda e: self.change_biome())
-        ttk.Label(top, text="You can only mine veins from one biome at a time", style="CardMuted.TLabel").pack(side="left")
+        self.hunt_var = tk.StringVar(value=", ".join(self.cfg["hunt"]["targets"]))
+        hunt_entry = ttk.Entry(top, textvariable=self.hunt_var, width=17)
+        hunt_entry.pack(side="right")
+        hunt_entry.bind("<FocusOut>", lambda e: self.save_mode())
+        ttk.Label(top, text="Hunt", style="Card.TLabel").pack(side="right", padx=(10, 6))
+        self.mode_var = tk.StringVar(value="Hunt" if self.cfg["mining"].get("mode") == "hunt" else "Stand & mine")
+        mode = ttk.Combobox(top, textvariable=self.mode_var, values=["Stand & mine", "Hunt"], state="readonly", width=11)
+        mode.pack(side="right")
+        mode.bind("<<ComboboxSelected>>", lambda e: self.save_mode())
+        ttk.Label(top, text="Mode", style="H.TLabel").pack(side="right", padx=(6, 6))
 
         ttk.Label(t, text="Ore Veins", style="H.TLabel").grid(row=1, column=0, sticky="w", pady=(10, 2))
         self.veins_frame = ttk.Frame(t, style="Card.TFrame")
@@ -1808,6 +2038,12 @@ class App:
                             compound="left" if img else "none", command=self.refresh_ore_list
                             ).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 18))
         self.refresh_ore_list()
+
+    def save_mode(self):
+        self.cfg["mining"]["mode"] = "hunt" if self.mode_var.get() == "Hunt" else "stand"
+        self.cfg["hunt"]["targets"] = [t.strip() for t in self.hunt_var.get().split(",") if t.strip()] or \
+            ["Corruption Crystal"]
+        save_config(self.cfg)
 
     def change_biome(self):
         if self.biome_var.get() == self.cfg["biome"]:
@@ -1997,6 +2233,8 @@ class App:
              "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
+            ("Test hunt detection", self.test_hunt,
+             "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
             ("Test Discord webhook", self.test_webhook,
              "Sends a test rare-ore ping, an hourly summary and an error with a screenshot to your webhook."),
             ("Read screen text (debug)", self.debug_screen,
@@ -2012,6 +2250,25 @@ class App:
                        ).grid(row=i, column=0, sticky="ew", pady=3)
             ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
                       ).grid(row=i, column=1, sticky="w", padx=10)
+
+    def test_hunt(self):
+        self.save_mode()
+        cfg = load_config()
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.5)
+        m = Macro(cfg, self.db, self.stats)
+        h = Hunter(m)
+        labs = h.look()
+        log(f"Hunt targets in view ({', '.join(cfg['hunt']['targets'])}): {len(labs)}")
+        for l in sorted(labs, key=lambda l: -l["h"]):
+            side = "center" if abs(l["x"]) < cfg["hunt"]["center_tolerance"] else ("right" if l["x"] > 0 else "left")
+            log(f"   {l['name']}  {l['hp'] or '?'} HP  - {side} ({l['x']:+.2f}), label size {l['h'] * 100:.1f}%"
+                + ("  <- would go for this one" if l is h.pick(labs) else ""))
+        a = h.find_anchor()
+        log(f"Anchor '{cfg['hunt']['anchor']}': " + (f"in view ({a['x']:+.2f})" if a else "not in view"))
+        cv2.imwrite(str(LOG_DIR / "debug_hunt.png"), grab(frac_region(cfg["hunt"]["scan_region_frac"])))
 
     def test_webhook(self):
         cfg = load_config()
@@ -2218,6 +2475,7 @@ class App:
         return errs, warns
 
     def show_confirm(self):
+        self.save_mode()
         if not self.save_settings():
             return
         self.refresh_ore_list()
@@ -2243,6 +2501,10 @@ class App:
                      fg=color or C["text"], font=FONT).pack(anchor="w")
 
         section("Mining", f"{cfg.get('biome', '')}: " + (", ".join(cfg["rocks_selected"]) or "(no veins)"))
+        if cfg["mining"].get("mode") == "hunt":
+            section("Hunt mode", f"Finds, walks to and mines: {', '.join(cfg['hunt']['targets'])}. "
+                    f"Turns the camera with the arrow keys and walks with '{cfg['hunt']['walk_key'].upper()}'. "
+                    f"Falls back to the {cfg['hunt']['anchor']} when nothing's in view.")
         when = f"every {cfg['sell']['every_minutes']:g} min" + (" + when the stash is full"
                                                                  if cfg["sell"].get("when_stash_full", True) else "")
         sell_txt = (f"Through the inventory ('{cfg['sell']['inventory_key'].upper()}'), {when} — "
@@ -2254,12 +2516,19 @@ class App:
             if kept:
                 section("Keeping (never sold)", ", ".join(kept))
         m = cfg["mining"]
-        movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
-                    f"no ore {m['no_ore_timeout_seconds']:g}s" if m.get("move_enabled") else "stays in place (movement off)")
+        if m.get("mode") == "hunt":
+            movement = "hunts targets (see above)"
+        elif m.get("move_enabled"):
+            movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
+                        f"no ore {m['no_ore_timeout_seconds']:g}s")
+        else:
+            movement = "stays in place (movement off)"
+        rare = cfg["detection"]["rare_ores"]
+        rare_txt = ", ".join(rare[:8]) + (f" and {len(rare) - 8} more" if len(rare) > 8 else "") if rare else "none"
         section("Mining settings",
                 f"Swing {m['hold_seconds']:g}s / release {m['release_seconds']:g}s \u2022 pickaxe key "
                 f"'{m['equip_key']}' \u2022 {movement}\n"
-                f"Rare-ore alerts: {', '.join(cfg['detection']['rare_ores']) or 'none'}")
+                f"Rare-ore alerts: {rare_txt}")
         if warns:
             section("Warnings", "\n".join("• " + x for x in warns), C["warn"])
         if errs:
