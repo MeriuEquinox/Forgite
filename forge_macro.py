@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -107,12 +107,42 @@ def sell_list(cfg, db):
     return [o for o in db.ores_for(cfg.get("rocks_selected", [])) if o not in keep]
 
 
+def ocr_skeleton(s):
+    """Fold characters OCR commonly mixes up, so 'Aquiade', 'Aqujade' and 'Aqu1ade' compare equal."""
+    s = s.replace("rn", "m").replace("vv", "w")
+    return s.translate(str.maketrans({"j": "i", "l": "i", "1": "i", "|": "i", "0": "o", "5": "s", "8": "b"}))
+
+
 class OreMatcher:
     """Maps a line of OCR text to a known ore name (exact substring first, then fuzzy)."""
 
     def __init__(self, names):
         self.lower = {n.lower(): n for n in names}
         self.by_len = sorted(self.lower, key=len, reverse=True)
+        self.norm = {re.sub(r"[^a-z0-9]", "", n.lower()): n for n in names}
+        self.skel = {}
+        for k, n in self.norm.items():
+            self.skel.setdefault(ocr_skeleton(k), n)
+
+    def best(self, text, cutoff=0.86, margin=0.04):
+        """The one ore a tile label most likely is: exact (ignoring spaces/punctuation) or a clear
+        fuzzy winner. Close calls between two similar names (Orange vs Arcane Crystal) return None."""
+        a = re.sub(r"[^a-z0-9]", "", text.lower())
+        if not a:
+            return None
+        if a in self.norm:
+            return self.norm[a]
+        if ocr_skeleton(a) in self.skel:  # same word once OCR lookalikes (i/j/l/1, 0/o, rn/m) are folded
+            return self.skel[ocr_skeleton(a)]
+        sa = ocr_skeleton(a)
+        scored = sorted(((difflib.SequenceMatcher(None, sa, ocr_skeleton(k)).ratio(), n)
+                         for k, n in self.norm.items()), reverse=True)
+        top, runner = scored[0], (scored[1] if len(scored) > 1 else (0, None))
+        if top[0] >= cutoff and top[0] - runner[0] >= margin:
+            return top[1]
+        # stray characters around an exact name ("f Sealed Curse", "Wraith x25")
+        hits = [n for k, n in self.norm.items() if k in a and len(a) - len(k) <= 4]
+        return max(hits, key=len) if hits else None
 
     def match(self, line):
         low = line.lower()
@@ -911,8 +941,6 @@ class Macro:
 
         # 5) page through the grid, clicking every tile whose name is on the sell list
         wanted_set, picked, last_sig = set(wanted), [], None
-        longer = {o: [x for x in self.matcher.lower.values() if norm_name(o) in norm_name(x) and x != o]
-                  for o in wanted}
         for page in range(s.get("max_pages", 40)):
             if not self.running.is_set():
                 return 0
@@ -926,8 +954,9 @@ class Macro:
                 cx, cy = center(bx)[0], int(bx[3] + 2.0 * h)  # tile icon sits just under its name
                 if cy > bottom - 4:
                     continue  # icon not on screen yet; it will be after the next scroll
-                ore = next((o for o in wanted_set - set(picked)
-                            if same_name(t, o) and not any(same_name(t, x) for x in longer[o])), None)
+                ore = self.matcher.best(t)
+                if ore not in wanted_set or ore in picked:
+                    ore = None
                 if not ore:
                     continue
                 roblox_click(cx, cy)

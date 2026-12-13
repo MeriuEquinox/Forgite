@@ -18,7 +18,7 @@ jobs:
           v=$(grep -oP '^VERSION = "\K[^"]+' forge_macro.py)
           [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "VERSION ($v) != tag (${GITHUB_REF_NAME})"; exit 1; }
       - name: Install
-        run: pip install -r requirements.txt pyinstaller
+        run: pip install -r requirements.txt pyinstaller pillow
       - name: Smoke test (imports + Windows OCR on a test image)
         shell: python
         run: |
@@ -52,6 +52,30 @@ jobs:
               if not full: print("::warning::stash-full test did not trigger")
           else:
               print("Runner has no OCR language pack; skipped OCR read test")
+      - name: Windows OCR reads every ore name (tile-label style)
+        shell: python
+        run: |
+          import os, sys; sys.path.insert(0, os.getcwd())
+          import numpy as np, cv2, forge_macro as fm
+          from PIL import Image, ImageDraw, ImageFont
+          if not fm.win_ocr_available():
+              print("::warning::no OCR language on runner; skipped"); sys.exit(0)
+          names = fm.RockDB().all_ores(); m = fm.OreMatcher(names)
+          font = ImageFont.truetype("C:/Windows/Fonts/segoeuib.ttf", 13)
+          colors = [(255, 255, 255), (120, 200, 255), (255, 210, 90), (255, 110, 110), (190, 140, 255)]
+          bad = []
+          for i, n in enumerate(names):
+              img = Image.new("RGB", (150, 34), (52, 36, 72))
+              d = ImageDraw.Draw(img)
+              w = d.textlength(n, font=font)
+              d.text(((150 - w) / 2, 8), n, font=font, fill=colors[i % len(colors)])
+              bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+              read = " ".join(t for t, _, _ in fm.ocr_full(bgr, 2.0))
+              if m.best(read) != n:
+                  bad.append((n, read, m.best(read)))
+          print(f"Windows OCR matched {len(names) - len(bad)}/{len(names)} ore names")
+          for n, read, got in bad:
+              print(f"::warning::{n!r}: OCR read {read!r} -> {got!r}")
       - name: Build exe
         run: pyinstaller --onefile --windowed --collect-all winrt --collect-all cv2 --icon forgite.ico --name Forgite forge_macro.py
       - name: Test the built exe starts
