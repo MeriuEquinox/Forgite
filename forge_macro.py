@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.6.3"
+VERSION = "2.6.4"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -228,6 +228,7 @@ def preprocess_text(img, dark_text=False):
 
 # ---- Windows built-in OCR (Windows.Media.Ocr via pywinrt) ------------------------------
 _win_ocr = {"engine": None, "error": None}
+_OCR_LOCK = threading.Lock()
 
 
 def _win_ocr_engine():
@@ -270,7 +271,15 @@ def _win_ocr_raw(img, scale):
 
     async def run():
         return await eng.recognize_async(bmp)
-    result = asyncio.run(run())
+    for attempt in range(4):
+        try:
+            with _OCR_LOCK:  # Windows OCR handles one recognition at a time per engine
+                result = asyncio.run(run())
+            break
+        except OSError as e:
+            if "already running" not in str(e) or attempt == 3:
+                raise
+            time.sleep(0.15)
     out = []
     for line in result.lines:
         words = []
@@ -512,6 +521,7 @@ class OreDetector:
         OCR_ENGINE["name"] = d.get("ocr_engine", "windows")
         self.on_ore = on_ore
         self.on_full = None
+        self.paused = threading.Event()  # set while the macro drives the inventory/sell UI
         self.history = deque()
         self.stop_evt = threading.Event()
         self.templates = {}
@@ -567,6 +577,9 @@ class OreDetector:
     def run(self):
         while not self.stop_evt.is_set():
             t = time.monotonic()
+            if self.paused.is_set():
+                self.stop_evt.wait(0.3)
+                continue
             try:
                 for ore, n in self.diff(t, self.read_frame(grab(self.current_region()))).items():
                     self.on_ore(ore, n)
@@ -603,6 +616,7 @@ class RockWatcher:
         self.cfg, self.stats = cfg, stats
         self.matcher = OreMatcher(list(db.drops))
         self.stop_evt = threading.Event()
+        self.paused = threading.Event()
 
     def scan(self):
         frac = self.cfg["mining"]["rock_label_region_frac"]
@@ -639,6 +653,9 @@ class RockWatcher:
     def run(self):
         while not self.stop_evt.is_set():
             t = time.monotonic()
+            if self.paused.is_set():
+                self.stop_evt.wait(0.3)
+                continue
             try:
                 rock, hp = self.scan()
                 self.stats.see_rock(rock, hp)
@@ -889,6 +906,23 @@ class Macro:
         return False
 
     def sell(self):
+        """Pause the screen watchers, run one sell, and never let an error crash the macro."""
+        self.detector.paused.set()
+        self.rocks.paused.set()
+        try:
+            return self._sell()
+        except Exception as e:
+            log(f"Sell failed: {e} - closing the menus and going back to mining.")
+            try:
+                self.close_menus()
+            except Exception:
+                pass
+            return 0
+        finally:
+            self.detector.paused.clear()
+            self.rocks.paused.clear()
+
+    def _sell(self):
         s = self.cfg["sell"]
         wanted = list(self.sell_ores)
         log(f"Selling ({len(wanted)} ore types eligible){' [DRY RUN]' if self.dry_run else ''}...")
@@ -1108,6 +1142,10 @@ class Macro:
                 (body_fn or self.loop)()
             except Exception as e:
                 log(f"Macro crashed: {e}")
+                try:
+                    self.close_menus()
+                except Exception:
+                    pass
             finally:
                 self.release_all()
                 self.detector.stop()

@@ -32,6 +32,19 @@ jobs:
               print("OCR read:", lines)
               m = fm.OreMatcher(fm.RockDB().all_ores())
               assert any(m.match(t) == "Lapis Lazuli" for t, _ in lines), "Windows OCR did not read the test text"
+              # several threads reading at once must not fail ("Another RecognizeAsync operation is already running")
+              import threading
+              errs = []
+              def hammer():
+                  for _ in range(8):
+                      try:
+                          fm.ocr_full(img, 2.0)
+                      except Exception as e:
+                          errs.append(repr(e))
+              ts = [threading.Thread(target=hammer) for _ in range(4)]
+              [t.start() for t in ts]; [t.join() for t in ts]
+              print("Concurrent OCR errors:", errs[:3])
+              assert not errs, "concurrent Windows OCR calls failed"
               # rock label + stash-full message, read through the real code paths (warn only)
               F = cv2.FONT_HERSHEY_SIMPLEX
               img = np.full((800, 1200, 3), (70, 80, 90), np.uint8)
