@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -1336,6 +1336,14 @@ class App:
                 self.cfg["mining"]["equip_key"] = "2"
             self.cfg["detection"]["region"] = None
             self.cfg["migrated_230"] = True
+            save_config(self.cfg)
+        if not self.cfg.get("migrated_241"):  # 2.4.1: wait out the ~45s ore respawn before moving
+            m = self.cfg["mining"]
+            if m.get("no_ore_timeout_seconds", 60) < 60:
+                m["no_ore_timeout_seconds"] = 60
+            if m.get("no_rock_seconds", 60) < 60:
+                m["no_rock_seconds"] = 60
+            self.cfg["migrated_241"] = True
             save_config(self.cfg)
         OCR_ENGINE["name"] = self.cfg["detection"].get("ocr_engine", "windows")
         self.db = RockDB()

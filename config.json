@@ -15,7 +15,7 @@
     "equip_key": "2",
     "hold_seconds": 4.0,
     "release_seconds": 0.15,
-    "no_ore_timeout_seconds": 45,
+    "no_ore_timeout_seconds": 60,
     "reposition_steps": [
       {
         "do": "hold",
@@ -28,7 +28,7 @@
       }
     ],
     "rock_label_check": true,
-    "no_rock_seconds": 6,
+    "no_rock_seconds": 60,
     "hp_stall_seconds": 15,
     "rock_scan_seconds": 1.5,
     "rock_label_region_frac": [
