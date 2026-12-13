@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.4.2"
+VERSION = "2.5.0"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -133,7 +133,7 @@ class OreMatcher:
 def grab(region=None):
     with mss.mss() as sct:
         mon = sct.monitors[1] if region is None else {
-            "left": region[0], "top": region[1], "width": region[2], "height": region[3]}
+            "left": int(region[0]), "top": int(region[1]), "width": int(region[2]), "height": int(region[3])}
         img = np.array(sct.grab(mon))
     return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
 
@@ -364,6 +364,41 @@ class Screen:
 
     def dump(self):
         return [t for t, _, _ in self.lines]
+
+
+def grid_labels(sc):
+    """Tile name labels in a Screen: OCR lines are split wherever there's a wide gap between words,
+    because a whole row of tile names can come back as one line."""
+    out = []
+    for _, _, words in sc.lines:
+        group = []
+        for w, b in sorted(words, key=lambda wb: wb[1][0]):
+            if group:
+                gap = b[0] - group[-1][1][2]
+                h = max(group[-1][1][3] - group[-1][1][1], b[3] - b[1])
+                if gap > 1.2 * h:
+                    out.append(group)
+                    group = []
+            group.append((w, b))
+        if group:
+            out.append(group)
+    labels = []
+    for g in out:
+        box = (min(b[0] for _, b in g), min(b[1] for _, b in g), max(b[2] for _, b in g), max(b[3] for _, b in g))
+        labels.append((" ".join(w for w, _ in g), box))
+    return labels
+
+
+def confirm_yes(sc):
+    """Center of the YES button on the 'HEY! Do you want to sell these items for ...?' dialog, or None."""
+    x, y, w, h = sc.region
+    yes = [b for b in sc.find_words("YES", case=False)
+           if x + w * 0.25 < center(b)[0] < x + w * 0.75 and y + h * 0.25 < center(b)[1] < y + h * 0.80]
+    if not yes:
+        return None
+    if not (sc.has("want to sell") or sc.find_words("NO", case=False) or sc.has("HEY")):
+        return None
+    return center(yes[0])
 
 
 SELL_SIGNS = ("Sell Items", "ell Items", "Select matching", "Hover over", "Picked items", "SELECTED")
@@ -850,67 +885,88 @@ class Macro:
                 return 0
         else:
             log("Couldn't find the ORES tab - continuing on the current tab.")
+
+        # 4) work out where the item grid is: below the RARITY row, above the "Hover over..." hint
         sc = Screen()
-        search = sc.find_words("Search")
-        if not search:
-            log("Couldn't find the Search box in the sell window.")
+        win = sc.region
+        rarity = sc.find_line("RARITY") or sc.find_line("Uncommon") or sc.find_line("Common")
+        hover = sc.find_line("Hover over") or sc.find_line("Picked items")
+        top = int(max(b[3] for _, b in rarity) + 4) if rarity else int(win[1] + win[3] * 0.33)
+        bottom = int(min(b[1] for _, b in hover) - 2) if hover else int(win[1] + win[3] * 0.69)
+        if bottom - top < 80:
+            log("Couldn't locate the item grid in the Sell window.")
             self.close_menus()
             return 0
-        search = min(search, key=lambda b: b[1])
-        sx, sy = center(search)
-        search_x = sx + int((search[3] - search[1]) * 3)  # click inside the box, right of the placeholder
+        grid = [win[0], top, win[2], bottom - top]
+        gx, gy = win[0] + win[2] // 2, top + (bottom - top) // 2
+        wheel = mouse.Controller()
 
-        # 4) search each ore and click its exact tile
-        picked = []
-        for ore in wanted:
+        # scroll to the very top first
+        pdi.moveTo(gx, gy)
+        for _ in range(s.get("scroll_to_top_ticks", 25)):
+            wheel.scroll(0, 1)
+            time.sleep(0.01)
+        if not self.wait(0.5):
+            return 0
+
+        # 5) page through the grid, clicking every tile whose name is on the sell list
+        wanted_set, picked, last_sig = set(wanted), [], None
+        longer = {o: [x for x in self.matcher.lower.values() if norm_name(o) in norm_name(x) and x != o]
+                  for o in wanted}
+        for page in range(s.get("max_pages", 40)):
             if not self.running.is_set():
                 return 0
-            roblox_click(search_x, sy)
-            self.type_text(ore)
-            if not self.wait(s["step_delay"]):
-                return 0
-            sc = Screen()
-            hover = sc.find_line("Hover over")
-            bottom = hover[0][1][1] if hover else sc.region[1] + sc.region[3] * 0.85
-            tiles = [(t, b) for t, b, _ in sc.lines
-                     if search[3] < b[1] < bottom and same_name(t, ore)
-                     and not any(same_name(t, o) and len(norm_name(o)) > len(norm_name(ore))
-                                 for o in self.matcher.lower.values())]
-            if not tiles:
-                continue  # none of this ore in the stash
-            t, b = min(tiles, key=lambda tb: (tb[1][1], tb[1][0]))
-            h = b[3] - b[1]
-            roblox_click(center(b)[0], int(b[3] + 2.0 * h))  # tile icon sits just under its name
-            picked.append(ore)
-            if not self.wait(s["click_delay"]):
+            labels = grid_labels(Screen(grid, scale=2.0))
+            sig = tuple(sorted(norm_name(t) for t, _ in labels))
+            if sig == last_sig:
+                break  # scrolling didn't change anything: reached the bottom
+            last_sig = sig
+            for t, bx in sorted(labels, key=lambda tb: (round(tb[1][1] / 20), tb[1][0])):
+                h = min(bx[3] - bx[1], win[3] * 0.016)  # label height (capped against loose OCR boxes)
+                cx, cy = center(bx)[0], int(bx[3] + 2.0 * h)  # tile icon sits just under its name
+                if cy > bottom - 4:
+                    continue  # icon not on screen yet; it will be after the next scroll
+                ore = next((o for o in wanted_set - set(picked)
+                            if same_name(t, o) and not any(same_name(t, x) for x in longer[o])), None)
+                if not ore:
+                    continue
+                roblox_click(cx, cy)
+                picked.append(ore)
+                if not self.wait(s["click_delay"]):
+                    return 0
+            if set(picked) >= wanted_set:
+                break
+            pdi.moveTo(gx, gy)
+            wheel.scroll(0, -s.get("scroll_ticks", 2))
+            if not self.wait(s.get("scroll_delay", 0.45)):
                 return 0
 
-        roblox_click(search_x, sy)
-        self.type_text("")
-        self.wait(s["step_delay"])
         sc = Screen()
         sel = re.search(r"S?ELECTED\s*(\d+)", " ".join(sc.dump()), re.I)
         log(f"Picked {len(picked)}: {', '.join(picked) or 'nothing'}"
             + (f" (game shows SELECTED {sel.group(1)})" if sel else ""))
 
-        # 5) Sell (+ confirm if the game asks)
-        if picked and not self.dry_run:
+        # 6) Sell -> "HEY! Do you want to sell these items for ...?" -> YES
+        if picked and self.dry_run:
+            clear = sc.find_words("Clear")
+            if clear:
+                roblox_click(*center(clear[0]))  # undo the selection
+                self.wait(0.4)
+        elif picked:
             sell_btn = [b for w, b in sc.words() if w == "Sell"]
-            if sell_btn:
-                roblox_click(*center(max(sell_btn, key=lambda b: b[1])))
-                self.wait(0.8)
-                conf = Screen()
-                for word in ("Confirm", "Yes", "CONFIRM", "YES"):
-                    hits = conf.find_words(word)
-                    if hits:
-                        roblox_click(*center(hits[0]))
-                        self.wait(0.6)
-                        break
-                log("Sold.")
-                for o in picked:
-                    self.stats.sold[o] += 1
-            else:
+            if not sell_btn:
                 log("Couldn't find the Sell button.")
+            else:
+                roblox_click(*center(max(sell_btn, key=lambda b: b[1])))
+                conf = self.ui_wait_for(lambda x: confirm_yes(x) is not None, timeout=4)
+                if not conf:
+                    log("The sell confirmation (YES/NO) didn't appear - nothing was sold.")
+                else:
+                    roblox_click(*confirm_yes(conf))
+                    gone = self.ui_wait_for(lambda x: confirm_yes(x) is None, timeout=4)
+                    log("Sold." if gone else "Clicked YES, but the confirmation is still showing.")
+                    for o in picked:
+                        self.stats.sold[o] += 1
         self.close_menus()
         return len(picked)
 

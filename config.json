@@ -45,7 +45,10 @@
     "inventory_key": "t",
     "step_delay": 0.6,
     "click_delay": 0.25,
-    "type_interval": 0.03
+    "scroll_ticks": 2,
+    "scroll_delay": 0.45,
+    "max_pages": 40,
+    "scroll_to_top_ticks": 25
   },
   "detection": {
     "method": "ocr",
