@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -1720,5 +1720,17 @@ class App:
         self.root.mainloop()
 
 
+def selftest():
+    """Used by the release build to prove the packaged exe starts: writes logs/selftest.txt and exits."""
+    ok, msg = ocr_status()
+    info = {"version": VERSION, "cv2": cv2.__version__, "numpy": np.__version__, "ocr": msg,
+            "rocks": len(RockDB().drops), "frozen": bool(getattr(sys, "frozen", False))}
+    (LOG_DIR / "selftest.txt").write_text(json.dumps(info))
+    print(json.dumps(info))
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+        sys.exit(0)
     App().run()

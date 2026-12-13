@@ -1,4 +1,4 @@
-opencv-python
+opencv-python-headless>=4.9,<5
 numpy
 mss
 pydirectinput

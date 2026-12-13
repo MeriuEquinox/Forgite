@@ -53,7 +53,17 @@ jobs:
           else:
               print("Runner has no OCR language pack; skipped OCR read test")
       - name: Build exe
-        run: pyinstaller --onefile --windowed --collect-all winrt --name ForgeMacro forge_macro.py
+        run: pyinstaller --onefile --windowed --collect-all winrt --collect-all cv2 --name ForgeMacro forge_macro.py
+      - name: Test the built exe starts
+        shell: pwsh
+        run: |
+          Copy-Item rocks.json,config.json dist/
+          $p = Start-Process dist/ForgeMacro.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force; throw "exe hung (probably an import error dialog)" }
+          if ($p.ExitCode -ne 0) { throw "exe exited with code $($p.ExitCode)" }
+          if (-not (Test-Path dist/logs/selftest.txt)) { throw "exe did not write selftest.txt" }
+          Get-Content dist/logs/selftest.txt
+          Remove-Item -Recurse -Force dist/logs, dist/rocks.json, dist/config.json
       - name: Package
         shell: pwsh
         run: |
