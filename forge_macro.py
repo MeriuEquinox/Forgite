@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -821,8 +821,13 @@ class Hunter:
         self.m, self.cfg = macro, macro.cfg
         self.h = macro.cfg["hunt"]
         self.targets = [norm_name(t) for t in self.h["targets"]]
-        self.gain = float(self.h.get("turn_gain", 0.8))      # arrow-key seconds per 1.0 of screen-width offset
-        self.flip = False                                    # True if the arrow keys turn the other way
+        self.method = self.h.get("turn_method", "mouse")      # "mouse" (right-drag) or "keys" (arrow keys)
+        self.gains = {"mouse": float(self.h.get("turn_gain_mouse", 300)),   # pixels per 1.0 of screen width
+                      "keys": float(self.h.get("turn_gain", 0.8))}         # seconds per 1.0 of screen width
+        self.flip = False          # True if turning goes the other way
+        self.dir_locked = False    # direction confirmed by a turn that worked
+        self.wrong = self.still = self.good = self.still_spin = 0
+        self.turns = 0             # turns spent on the current target
         self.spins = 0
         self.steps = 0                                       # approach steps on the current target
         self.last = None                                     # last target we were going for
@@ -867,6 +872,14 @@ class Hunter:
     def ore_time(self):
         return self.m.stats.last_ore_time
 
+    def view_sig(self):
+        """Tiny grayscale thumbnail of the view, to tell whether a spin actually turned the camera."""
+        img = grab(frac_region(self.h["scan_region_frac"]))
+        return cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+    def view_changed(self, a, b):
+        return float(np.mean(np.abs(a - b))) > self.h.get("spin_change_threshold", 6.0)
+
     def now(self):
         return time.monotonic()
 
@@ -876,30 +889,74 @@ class Hunter:
         return bool(n) and any(t in n or (len(n) >= 6 and n in t) or same_name(name, t) for t in self.targets)
 
     def pick(self, labs):
-        if self.last is not None:  # stick with the one we were going for, if it's still around
-            near = min(labs, key=lambda l: abs(l["x"] - self.last["x"]) + 3 * abs(l["h"] - self.last["h"]))
-            if abs(near["x"] - self.last["x"]) < 0.15:
+        if self.last is not None:  # stick with the one we were going for (same label size), if still around
+            ref = self.last
+            near = min(labs, key=lambda l: abs(l["h"] - ref["h"]) / max(ref["h"], 1e-3) + abs(l["x"] - ref["x"]))
+            if abs(near["h"] - ref["h"]) <= 0.35 * max(ref["h"], 1e-3):
                 return near
         return max(labs, key=lambda l: l["h"] - 0.02 * abs(l["x"]))  # biggest label = closest
 
+    def rotate(self, units):
+        """Turn the camera: + = view turns right. Mouse: right-drag by `units` pixels (raw mouse movement,
+        which is what Roblox's camera reads). Keys: hold the arrow key for `units` seconds."""
+        if self.method == "mouse":
+            px, step = int(round(units)), 12
+            if sys.platform == "win32":
+                u = ctypes.windll.user32
+                u.mouse_event(0x0008, 0, 0, 0, 0)  # right button down
+                time.sleep(0.03)
+                left = px
+                while left:
+                    d = max(-step, min(step, left))
+                    u.mouse_event(0x0001, d, 0, 0, 0)  # relative move
+                    left -= d
+                    time.sleep(0.008)
+                time.sleep(0.03)
+                u.mouse_event(0x0010, 0, 0, 0, 0)  # right button up
+            return self.m.wait(0.05)
+        return self.hold(self.h["turn_right"] if units > 0 else self.h["turn_left"], abs(units))
+
     def turn(self, x):
-        """Turn the camera so something at screen offset x moves to the center; returns the new offset."""
-        right = (x > 0) != self.flip
-        secs = min(0.6, max(0.03, self.gain * abs(x)))
-        if not self.hold(self.h["turn_right"] if right else self.h["turn_left"], secs):
+        """Turn so the tracked target (now at screen offset x) moves to the center. Calibrates the amount
+        per turn, learns the direction (only after two consistent readings), and switches between mouse
+        and arrow-key turning if the camera doesn't move at all. Returns the target's new offset."""
+        ref = self.last or {"h": 0, "y": 0.3}
+        gain = self.gains[self.method]
+        lo, hi = (3, 500) if self.method == "mouse" else (0.03, 0.6)
+        amount = min(hi, max(lo, gain * abs(x)))
+        sign = 1 if (x > 0) != self.flip else -1
+        if not self.rotate(sign * amount):
             return None
-        self.m.wait(0.15)
+        self.m.wait(0.2)
         labs = self.look()
         if not labs:
             return None
-        new = min(labs, key=lambda l: abs(l["x"]) + 3 * abs(l["h"] - (self.last or {"h": 0})["h"]))["x"]
-        if abs(new) > abs(x) * 1.1 and (new > 0) == (x > 0):
-            self.flip = not self.flip          # arrow keys turn the other way in this game/camera
-            log(f"  hunt: camera turns the other way - flipping arrow keys")
-        elif (new > 0) != (x > 0) and abs(new) > 0.5 * abs(x):
-            self.gain = max(0.1, self.gain * 0.7)   # overshot
-        elif (new > 0) == (x > 0) and abs(new) > 0.5 * abs(x):
-            self.gain = min(4.0, self.gain * 1.3)   # undershot
+        # same rock = same label size and height (turning doesn't change distance)
+        cur = min(labs, key=lambda l: abs(l["h"] - ref["h"]) / max(ref["h"], 1e-3) + 3 * abs(l["y"] - ref["y"]))
+        new, moved = cur["x"], cur["x"] - x
+        if abs(moved) < max(0.01, 0.25 * abs(x)):  # (almost) no movement: maybe this turning method does nothing
+            self.still += 1
+            if self.still >= 3:
+                other = "keys" if self.method == "mouse" else "mouse"
+                log(f"  hunt: camera didn't move with {self.method} turning - switching to {other}")
+                self.method, self.still = other, 0
+                self.flip, self.dir_locked, self.wrong, self.good = False, False, 0, 0  # learn direction afresh
+            return new
+        self.still = 0
+        if moved * x > 0:  # moved away from center: we're turning the wrong way
+            self.wrong += 1
+            self.good = 0
+            if self.wrong >= (4 if self.dir_locked else 2):
+                self.flip, self.wrong, self.dir_locked = not self.flip, 0, False
+                log("  hunt: camera turns the other way - flipping direction")
+            return new
+        self.wrong = 0
+        self.good += 1
+        if self.good >= 2:
+            self.dir_locked = True
+        ratio = max(0.4, min(2.5, abs(x) / abs(moved)))
+        self.gains[self.method] = max(lo, min(hi * 4, gain * (0.5 + 0.5 * ratio)))
+        self.last = dict(cur)
         return new
 
     # ---- one decision; returns False when the macro should stop
@@ -911,13 +968,20 @@ class Hunter:
             return self.search()
         self.spins = 0
         t = self.pick(labs)
-        if self.last is None or abs(t["x"] - self.last["x"]) > 0.15:
-            self.steps = 0
+        if self.last is None or abs(t["h"] - self.last["h"]) > 0.4 * max(self.last["h"], 1e-3):
+            self.steps = self.turns = 0
         self.last = t
         self.m.stats.see_rock(t["name"], t["hp"])
         if abs(t["x"]) > self.h["center_tolerance"]:
-            self.turn(t["x"])
-            return True
+            self.turns += 1
+            if self.turns <= 10:
+                self.turn(t["x"])
+                return True
+            if abs(t["x"]) > 0.15:  # can't line it up - try a different one
+                log(f"  hunt: couldn't line up this {t['name']} after 10 turns - trying another")
+                self.last, self.turns = None, 0
+                return self.rotate((1 if not self.flip else -1) * (60 if self.method == "mouse" else 0.2))
+            # roughly ahead: walk anyway
         if t["h"] >= self.h["probe_min_h"] and self.probe(t):
             return self.mine(t)
         return self.approach(t)
@@ -978,7 +1042,19 @@ class Hunter:
         self.last = None
         self.spins += 1
         if self.spins <= self.h["spins_before_anchor"]:
-            return self.hold(self.h["turn_right"] if not self.flip else self.h["turn_left"], self.h["spin_seconds"])
+            before = self.view_sig()
+            ok = self.rotate((1 if not self.flip else -1) *
+                             (self.h.get("spin_pixels", 140) if self.method == "mouse" else self.h["spin_seconds"]))
+            if self.view_changed(before, self.view_sig()):
+                self.still_spin = 0
+            else:
+                self.still_spin += 1
+                if self.still_spin >= 3:
+                    other = "keys" if self.method == "mouse" else "mouse"
+                    log(f"  hunt: the view didn't change when spinning with {self.method} - switching to {other}")
+                    self.method, self.still_spin = other, 0
+                    self.flip, self.dir_locked, self.wrong, self.good = False, False, 0, 0
+            return ok
         self.spins = 0
         a = self.find_anchor()
         if not a:
@@ -987,8 +1063,9 @@ class Hunter:
         log(f"  hunt: nothing in view - heading back toward {self.h['anchor']}")
         for _ in range(10):
             if abs(a["x"]) > self.h["center_tolerance"] * 1.5:
-                self.hold(self.h["turn_right"] if (a["x"] > 0) != self.flip else self.h["turn_left"],
-                          min(0.6, max(0.03, self.gain * abs(a["x"]))))
+                g = self.gains[self.method]
+                amt = min(500, max(3, g * abs(a["x"]))) if self.method == "mouse" else min(0.6, max(0.03, g * abs(a["x"])))
+                self.rotate((1 if (a["x"] > 0) != self.flip else -1) * amt)
             elif a["h"] >= self.h["anchor_arrive_h"]:
                 break
             else:
@@ -2509,7 +2586,8 @@ class App:
         section("Mining", f"{cfg.get('biome', '')}: " + (", ".join(cfg["rocks_selected"]) or "(no veins)"))
         if cfg["mining"].get("mode") == "hunt":
             section("Hunt mode", f"Finds, walks to and mines: {', '.join(cfg['hunt']['targets'])}. "
-                    f"Turns the camera with the arrow keys and walks with '{cfg['hunt']['walk_key'].upper()}'. "
+                    f"Turns the camera by right-click dragging (or the arrow keys) and walks with "
+                    f"'{cfg['hunt']['walk_key'].upper()}'. "
                     f"Falls back to the {cfg['hunt']['anchor']} when nothing's in view.")
         when = f"every {cfg['sell']['every_minutes']:g} min" + (" + when the stash is full"
                                                                  if cfg["sell"].get("when_stash_full", True) else "")

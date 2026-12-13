@@ -134,6 +134,9 @@
     "mine_stall_seconds": 8,
     "spin_seconds": 0.35,
     "spins_before_anchor": 14,
-    "anchor_arrive_h": 0.02
+    "anchor_arrive_h": 0.02,
+    "turn_method": "mouse",
+    "turn_gain_mouse": 300,
+    "spin_pixels": 140
   }
 }
