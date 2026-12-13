@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -1056,19 +1056,20 @@ class Macro:
                 log(f"Note: you're mining {self.stats.rock}, which isn't in your selected rocks - "
                     "its ores won't be sold unless you tick it.")
                 warned_rock = self.stats.rock
-            if m.get("rock_label_check", True) and self.stats.rock is None and not label_warned \
-                    and now - loop_start > 40:
-                log("Haven't been able to read a rock name/HP label yet - using the no-ore timer instead.")
-                label_warned = True
-            if m.get("rock_label_check", True) and self.stats.rock is not None:
-                if now - self.stats.rock_seen > m["no_rock_seconds"]:
-                    self.reposition("No rock in front of you")
-                    continue
-                if now - self.stats.hp_changed > m["hp_stall_seconds"]:
-                    self.reposition(f"{self.stats.rock or 'Rock'} HP isn't dropping")
-                    continue
-            if now - self.stats.last_ore_time > m["no_ore_timeout_seconds"]:
-                self.reposition("No ore for a while")
+            if m.get("move_enabled", False):  # off by default: stand still and keep mining
+                if m.get("rock_label_check", True) and self.stats.rock is None and not label_warned \
+                        and now - loop_start > 40:
+                    log("Haven't been able to read a rock name/HP label yet - using the no-ore timer instead.")
+                    label_warned = True
+                if m.get("rock_label_check", True) and self.stats.rock is not None:
+                    if now - self.stats.rock_seen > m["no_rock_seconds"]:
+                        self.reposition("No rock in front of you")
+                        continue
+                    if now - self.stats.hp_changed > m["hp_stall_seconds"]:
+                        self.reposition(f"{self.stats.rock or 'Rock'} HP isn't dropping")
+                        continue
+                if now - self.stats.last_ore_time > m["no_ore_timeout_seconds"]:
+                    self.reposition("No ore for a while")
 
             if now - last_summary > 60:
                 log("STATS " + self.stats.summary())
@@ -1460,6 +1461,10 @@ class App:
         if upd.get("repo", "").lower() in ("meriuequinox/forge-macro", ""):
             upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
             save_config(self.cfg)
+        if not self.cfg.get("migrated_262"):  # 2.6.2: movement off (can't reliably tell a rock is gone)
+            self.cfg["mining"]["move_enabled"] = False
+            self.cfg["migrated_262"] = True
+            save_config(self.cfg)
         if not self.cfg.get("migrated_241"):  # 2.4.1: wait out the ~45s ore respawn before moving
             m = self.cfg["mining"]
             if m.get("no_ore_timeout_seconds", 60) < 60:
@@ -1687,6 +1692,7 @@ class App:
             ("Pickaxe key", ("mining", "equip_key"), str),
             ("Swing hold (s)", ("mining", "hold_seconds"), float),
             ("Swing release (s)", ("mining", "release_seconds"), float),
+            ("Move to find rocks", ("mining", "move_enabled"), bool),
             ("Track rock HP label", ("mining", "rock_label_check"), bool),
             ("Move if no rock for (s)", ("mining", "no_rock_seconds"), float),
             ("Move if HP stalls for (s)", ("mining", "hp_stall_seconds"), float),
@@ -2006,10 +2012,11 @@ class App:
             if kept:
                 section("Keeping (never sold)", ", ".join(kept))
         m = cfg["mining"]
+        movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
+                    f"no ore {m['no_ore_timeout_seconds']:g}s" if m.get("move_enabled") else "stays in place (movement off)")
         section("Mining settings",
-                f"Swing {m['hold_seconds']:g}s / release {m['release_seconds']:g}s • pickaxe key "
-                f"'{m['equip_key']}' • reposition when no rock for {m['no_rock_seconds']:g}s / HP stalls "
-                f"{m['hp_stall_seconds']:g}s / no ore {m['no_ore_timeout_seconds']:g}s\n"
+                f"Swing {m['hold_seconds']:g}s / release {m['release_seconds']:g}s \u2022 pickaxe key "
+                f"'{m['equip_key']}' \u2022 {movement}\n"
                 f"Rare-ore alerts: {', '.join(cfg['detection']['rare_ores']) or 'none'}")
         if warns:
             section("Warnings", "\n".join("• " + x for x in warns), C["warn"])

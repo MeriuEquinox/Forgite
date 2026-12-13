@@ -21,7 +21,7 @@ No setup is required. To check things work before a long run, the **Setup** tab 
 
 ## What it does
 - **Mines** by holding left click in bursts.
-- **Reads the rock label** above the rock (for example "Hana Pebble 12,600 HP"). If no rock is in front of you for about a minute (ores respawn after ~45s, so it waits them out), or the rock's HP stops dropping for 15s, it repositions. If it can't read labels, it falls back to "no ore for N seconds".
+- **Stays in place** and keeps swinging at the rocks in front of you, so it mines them again as they respawn (about every 45s). It shows the rock name and HP it reads (for example "Hana Pebble 12,600 HP") in the status bar. Moving to find rocks is off by default (Settings > Mining > Move to find rocks) because the macro can't yet reliably tell when a rock is gone.
 - **Sells through the inventory.** It presses T, clicks SELL and opens the **Ores** tab. Then it scrolls through the grid from the top, clicks every tile whose name is on your sell list, clicks **Sell**, and confirms with **YES**. Ores you don't have are skipped. Kept ores and anything not on the list are never touched.
 - **Sells on a timer** (every 10 minutes by default), and also **right away when the stash is full**. It detects the full stash from the red "You have filled all the available slots" message. If the stash is full and nothing in it can be sold, the macro stops and alerts you.
 - **Counts ore pickups** from the bottom-left feed, logs them to `logs/ores.csv`, and beeps (with an optional Discord message) on rare ores.
