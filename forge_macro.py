@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -498,6 +498,18 @@ class OreDetector:
         self.stop_evt.set()
 
 
+def parse_hp(word):
+    """'12,600' / '12.6OO' / '12600' -> 12600; anything mostly non-numeric -> None."""
+    w = word.strip(".,:;|")
+    if not w:
+        return None
+    fixed = w.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5"}))
+    digits = re.sub(r"[^0-9]", "", fixed)
+    if len(digits) < 2 or len(digits) < 0.6 * len(re.sub(r"[,\.\s']", "", w)):
+        return None
+    return int(digits)
+
+
 class RockWatcher:
     """
     Reads the rock name + HP label above rocks ("Hana Pebble  12,600 HP") near the screen
@@ -517,19 +529,21 @@ class RockWatcher:
         words = sc.words()
         best = None
         for w, b in words:
-            if w.strip(".,:") not in ("HP", "Hp", "hp"):
+            if w.strip(".,:").upper() != "HP" and not re.fullmatch(r"[\dOoIl,\.]{2,}HP", w.strip(".,:"), re.I):
                 continue
+            glued = parse_hp(w.strip(".,:")[:-2]) if len(w.strip(".,:")) > 2 else None
             h = b[3] - b[1]
             row = sorted([(ww, bb) for ww, bb in words
                           if abs((bb[1] + bb[3]) / 2 - (b[1] + b[3]) / 2) < 0.7 * h and bb[2] <= b[0] + 2
                           and b[0] - bb[2] < 40 * h], key=lambda t: t[1][0])
             hp, name_words = None, []
             for ww, bb in row:
-                digits = re.sub(r"[,\.\s]", "", ww)
-                if digits.isdigit():
-                    hp = int(digits)
-                else:
+                v = parse_hp(ww)
+                if v is not None:
+                    hp = v
+                elif hp is None:  # name words come before the number
                     name_words.append(ww)
+            hp = glued if glued is not None else hp
             name = " ".join(name_words).strip()
             if not name:
                 continue

@@ -43,6 +43,7 @@ jobs:
               cfg = fm.load_config()
               rock = fm.RockWatcher(cfg, fm.RockDB(), fm.Stats()).scan()
               print("Rock label read:", rock)
+              print("Rock region words:", fm.Screen(fm.frac_region(cfg["mining"]["rock_label_region_frac"]), 2.0).words())
               if rock[0] != "Hana Pebble": print("::warning::rock label test did not read Hana Pebble")
               det = fm.OreDetector(cfg, fm.RockDB().all_ores(), lambda o, n: None); full = []
               det.on_full = lambda: full.append(1)
