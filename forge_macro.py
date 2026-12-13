@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -912,6 +912,8 @@ class Hunter:
         self.walk_ref = None
         self.misses = 0
         self.calibrated, self.cal_fail = False, 0
+        self.cal_amt = {"mouse": 20.0, "keys": 0.06}   # test-turn size, adapted until readings are clean
+        self.static = set()        # bar positions that never move when the camera turns (HUD etc.)
         self.spins = 0
         self.steps = 0                                       # approach steps on the current target
         self.last = None                                     # last target we were going for
@@ -943,6 +945,9 @@ class Hunter:
                 self.read_label(t)
             if self.h.get("require_name"):
                 out = [t for t in out if not t["raw"] or self.is_target(t["raw"])]
+        if self.static:
+            out = [t for t in out if self.bar_key(t) not in self.static
+                   and not any(abs(t["x"] - k[0]) < 0.01 and abs(t["y"] - k[1]) < 0.01 for k in self.static)]
         if out or not self.h.get("ocr_fallback", True):
             return out
         for l in self.m.rocks.labels(self.h["scan_region_frac"], scale=2.0):
@@ -1016,7 +1021,8 @@ class Hunter:
             near = min(labs, key=lambda l: abs(l["h"] - ref["h"]) / max(ref["h"], 1e-3) + abs(l["x"] - ref["x"]))
             if abs(near["h"] - ref["h"]) <= 0.35 * max(ref["h"], 1e-3):
                 return near
-        return max(labs, key=lambda l: l["h"] - 0.02 * abs(l["x"]))  # biggest label = closest
+        # in Roblox bars barely change size with distance, but closer rocks' bars sit lower on screen
+        return max(labs, key=lambda l: l["y"] - 0.3 * abs(l["x"]))
 
     def rotate(self, units):
         """Turn the camera: + = view turns right. Mouse: right-drag by `units` pixels (raw mouse movement,
@@ -1051,6 +1057,8 @@ class Hunter:
                 if not same(a, b):
                     continue
                 d = b["x"] - a["x"]
+                if abs(d) < 0.004:
+                    continue  # didn't move at all: a HUD element or the like, not something in the world
                 votes = sum(1 for a2 in before
                             if any(same(a2, b2) and abs((b2["x"] - a2["x"]) - d) < 0.03 for b2 in after))
                 key = (votes, -abs(abs(d) - abs(expect)))
@@ -1077,6 +1085,7 @@ class Hunter:
         moved = self.est_shift(before, after, x) if before else None
         if moved is None:
             return None
+        self.note_static(before, after, moved)
         new = x + moved
         if abs(moved) < max(0.01, 0.25 * abs(x)):  # (almost) no movement: maybe this turning method does nothing
             self.still += 1
@@ -1134,29 +1143,29 @@ class Hunter:
                 self.last, self.turns = None, 0
                 return self.rotate((1 if not self.flip else -1) * (60 if self.method == "mouse" else 0.2))
             # roughly ahead: walk anyway
-        if t["h"] >= self.reach_h * 0.8:
-            if self.probe(t):
-                # learn the bar size at which mining reaches: a bit under the typical size of recent hits
-                self.hits = (self.hits + [t["h"]])[-8:]
-                self.misses = 0
-                # lower quarter of recent hits: lets the size learn downward too (we try at 80% of it)
-                self.reach_h = min(self.reach_max, sorted(self.hits)[len(self.hits) // 4])
-                return self.mine(t)
-            self.misses += 1
-            if self.misses >= 2:  # two misses in a row (one can just be slightly off-aim): it's further than that
-                self.misses = 0
-                if not self.hits:
-                    self.reach_h = min(self.reach_max, max(self.reach_h, t["h"] * 1.08))
-                else:
-                    med = sorted(self.hits)[len(self.hits) // 2]
-                    self.reach_h = min(self.reach_max, 1.2 * med, self.reach_h * 1.03)
+        if self.probe(t):
+            return self.mine(t)
         return self.approach(t)
+
+    @staticmethod
+    def bar_key(t):
+        return (round(t["x"], 2), round(t["y"], 2))
+
+    def note_static(self, before, after, shift):
+        """After a turn that moved the view, bars that stayed exactly put aren't in the world: ignore them."""
+        if shift is None or abs(shift) < 0.02:
+            return
+        for a in before:
+            if any(abs(b["x"] - a["x"]) < 0.004 and abs(b["y"] - a["y"]) < 0.004 for b in after):
+                if self.bar_key(a) not in self.static:
+                    self.static.add(self.bar_key(a))
+                    log(f"  hunt: ignoring a bar that doesn't move with the camera (at {a['x']:+.2f}, {a['y']:.2f})")
 
     def calibrate(self, before):
         """Two small, deliberate turns, measuring how far all the bars shift each time. If both agree, that
         gives the turn strength and direction for this camera/sensitivity before any real turning (small
         turns can't overshoot; two readings guard against a bar sliding out of view mid-measurement)."""
-        amt = 30 if self.method == "mouse" else 0.08
+        amt = self.cal_amt[self.method]
         shifts = []
         for _ in range(2):
             if not self.rotate(amt):
@@ -1166,16 +1175,25 @@ class Hunter:
             shift = self.est_shift(before, after, 0) if (before and after) else None
             if shift is not None and abs(shift) >= 0.004:
                 shifts.append(shift)
+                self.note_static(before, after, shift)
             before = after
         ok = (len(shifts) == 2 and (shifts[0] > 0) == (shifts[1] > 0)
               and 0.6 <= abs(shifts[0]) / abs(shifts[1]) <= 1.6)
+        if ok:  # readings agree - but only trust a medium-sized movement
+            mean = (abs(shifts[0]) + abs(shifts[1])) / 2
+            if mean < 0.025:
+                self.cal_amt[self.method] *= 2      # too small to measure reliably: test with a bigger turn
+                ok = False
+            elif mean > 0.18:
+                self.cal_amt[self.method] /= 2      # so big that bars could swap places: smaller turn
+                ok = False
         if not ok:
             self.cal_fail += 1
             if self.cal_fail >= 3 and not shifts:
                 other = "keys" if self.method == "mouse" else "mouse"
                 log(f"  hunt: calibration turns didn't move the view with {self.method} - trying {other}")
                 self.method, self.cal_fail = other, 0
-            elif self.cal_fail >= 6:  # can't get two matching readings: carry on and learn while turning
+            elif self.cal_fail >= 8:  # can't get two matching readings: carry on and learn while turning
                 self.calibrated, self.cal_fail = True, 0
                 log("  hunt: couldn't calibrate cleanly - learning while turning")
             return True
@@ -1190,41 +1208,49 @@ class Hunter:
 
     def gain_limits(self):
         """Believable turn strengths: pixels (mouse) or seconds (arrow keys) per screen width."""
-        return (25, 1500) if self.method == "mouse" else (0.08, 3.0)
+        return (25, 6000) if self.method == "mouse" else (0.08, 6.0)
 
     def probe(self, t):
-        """Swing briefly: if an ore drops or the target's HP goes down, we're in range."""
-        if t.get("bar") is not None and t["hp"] is None:
-            self.read_label(t)
+        """Stand still and swing briefly. In range if the target's health bar got shorter (exact pixel
+        comparison: same spot, same distance), its HP number dropped, or an ore popped."""
         before = self.ore_time()
+        if t.get("bar") is not None and t["hp"] is None and self.h.get("read_hp", True):
+            self.read_label(t)
         if not self.swing(self.h["probe_seconds"]):
             return False
         if self.ore_time() > before:
             return True
-        labs = self.look(need_hp=True)
-        now = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
-        return bool(now and real_drop(t["hp"], now["hp"]))
+        labs = self.look(need_hp=bool(t["hp"]))
+        now = self.same_bar(t, labs)
+        if now is None:
+            return False
+        shrank = t.get("bar") is not None and now.get("bar") is not None and \
+            (t["bar"][2] - t["bar"][0]) - (now["bar"][2] - now["bar"][0]) >= max(2, 0.02 * (t["bar"][2] - t["bar"][0]))
+        return bool(shrank or real_drop(t["hp"], now["hp"]))
+
+    @staticmethod
+    def same_bar(t, labs):
+        """The bar in `labs` that's the same as t, when nothing moved (left edge stays put as it shrinks)."""
+        if not labs:
+            return None
+        if t.get("bar") is not None:
+            cand = [l for l in labs if l.get("bar") is not None
+                    and abs(l["bar"][0] - t["bar"][0]) <= 4 and abs(l["bar"][1] - t["bar"][1]) <= 4]
+            if cand:
+                return cand[0]
+        near = min(labs, key=lambda l: abs(l["x"] - t["x"]) + abs(l["y"] - t["y"]))
+        return near if abs(near["x"] - t["x"]) < 0.04 and abs(near["y"] - t["y"]) < 0.04 else None
 
     def approach(self, t):
-        """Walk toward the target, planning the step from the distance left. Distance goes roughly with
-        1 / bar width; the walking rate (change of 1/width per second) is learned from earlier steps, and
-        each step covers at most ~60% of what's left, so it closes in without walking past."""
+        """Short, fixed steps toward the target (bar size barely changes with distance in Roblox, so it
+        can't be used to plan long walks); after each step the next probe swing tells if it's in reach."""
         self.steps += 1
         if self.steps > self.h["max_steps_per_target"]:
             log(f"  hunt: can't reach this {t['name']} - jumping/strafing and trying another")
             self.unstick()
-            self.steps, self.last, self.walk_ref = 0, None, None
+            self.steps, self.last = 0, None
             return True
-        gap = 1 / max(t["h"], 1e-3) - 1 / max(self.reach_h, 1e-3)
-        if gap <= 0:
-            secs = self.h["walk_min"]
-        elif self.walk_rate:
-            secs = 0.6 * gap / self.walk_rate
-        else:
-            secs = self.h.get("walk_first", 0.35)   # don't know the speed yet: a short, safe step
-        secs = max(self.h["walk_min"], min(self.h["walk_max"], secs))
-        self.walk_ref = (t["h"], secs)
-        return self.hold(self.h["walk_key"], secs)
+        return self.hold(self.h["walk_key"], self.h.get("walk_step", 0.3))
 
     def learn_walk(self, t):
         """Update the walking rate from the last step, if we're still looking at the same target."""
@@ -1247,6 +1273,7 @@ class Hunter:
     def mine(self, t):
         log(f"  hunt: mining {t['name']}" + (f" ({t['hp']:,} HP)" if t["hp"] else ""))
         hp, hp_t = t["hp"], self.now()
+        bar_w = (t["bar"][2] - t["bar"][0]) if t.get("bar") is not None else None
         while self.m.running.is_set():
             if not self.swing(self.cfg["mining"]["hold_seconds"]):
                 return False
@@ -1256,8 +1283,11 @@ class Hunter:
                 log(f"  hunt: {t['name']} done")
                 self.last, self.steps = None, 0
                 return True
-            if cur["hp"] and (hp is None or real_drop(hp, cur["hp"])):
-                hp, hp_t = cur["hp"], self.now()
+            w = (cur["bar"][2] - cur["bar"][0]) if cur.get("bar") is not None else None
+            if (cur["hp"] and (hp is None or real_drop(hp, cur["hp"]))) or \
+                    (w is not None and (bar_w is None or w < bar_w - 1)):
+                hp, hp_t = cur["hp"] or hp, self.now()
+                bar_w = w if w is not None else bar_w
             elif self.now() - hp_t > self.h["mine_stall_seconds"]:
                 log(f"  hunt: {t['name']} HP stopped dropping - moving closer")
                 return True
