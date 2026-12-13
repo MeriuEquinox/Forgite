@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.3.3"
+VERSION = "2.4.0"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -1191,6 +1191,131 @@ def apply_update(info):
     return lambda: subprocess.Popen([sys.executable, str(BASE / "forge_macro.py")], cwd=str(BASE))
 
 
+# ================================================================ theme
+C = dict(bg="#14161b", card="#1c1f26", card2="#262a34", line="#323745", text="#e8eaf0",
+         muted="#8b92a5", accent="#f59e0b", accent2="#fbbf24", ok="#22c55e", bad="#ef4444", warn="#f59e0b")
+FONT = ("Segoe UI", 9)
+
+
+_theme_imgs = []
+
+
+def _png_image(draw, size=14, k=4, pad_right=7):
+    """Antialiased tk image: *draw* paints on a k-times-larger BGRA canvas, which is then downscaled.
+    pad_right adds transparent space after the box (gap before the checkbox label)."""
+    import base64
+    big = np.zeros((size * k, size * k, 4), np.uint8)
+    draw(big, size * k)
+    small = np.zeros((size, size + pad_right, 4), np.uint8)
+    small[:, :size] = cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".png", small)
+    img = tk.PhotoImage(data=base64.b64encode(buf.tobytes()).decode())
+    _theme_imgs.append(img)
+    return img
+
+
+def _bgra(hex_color, a=255):
+    h = hex_color.lstrip("#")
+    return (int(h[4:6], 16), int(h[2:4], 16), int(h[0:2], 16), a)
+
+
+def _rounded(img, s, fill, border=None, r=None, inset=0):
+    r = r or s // 4
+    x0, y0, x1, y1 = inset, inset, s - 1 - inset, s - 1 - inset
+    for col, shrink in ((border, 0), (fill, s // 14 if border else 0)):
+        if col is None:
+            continue
+        a, b, c, d = x0 + shrink, y0 + shrink, x1 - shrink, y1 - shrink
+        rr = max(1, r - shrink)
+        cv2.rectangle(img, (a + rr, b), (c - rr, d), col, -1)
+        cv2.rectangle(img, (a, b + rr), (c, d - rr), col, -1)
+        for cx, cy in ((a + rr, b + rr), (c - rr, b + rr), (a + rr, d - rr), (c - rr, d - rr)):
+            cv2.circle(img, (cx, cy), rr, col, -1, cv2.LINE_AA)
+
+
+def _checkbox_images():
+    def off(img, s):
+        _rounded(img, s, _bgra(C["card2"]), _bgra(C["line"]))
+
+    def hover(img, s):
+        _rounded(img, s, _bgra(C["card2"]), _bgra(C["muted"]))
+
+    def on(img, s):
+        _rounded(img, s, _bgra(C["accent"]))
+        pts = np.array([[s * 0.24, s * 0.52], [s * 0.42, s * 0.70], [s * 0.76, s * 0.32]], np.int32)
+        cv2.polylines(img, [pts], False, _bgra("#16130a"), max(2, s // 9), cv2.LINE_AA)
+    return _png_image(off), _png_image(hover), _png_image(on)
+
+
+def apply_theme(root):
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    root.configure(bg=C["bg"])
+    st.configure(".", background=C["bg"], foreground=C["text"], fieldbackground=C["card2"],
+                 bordercolor=C["line"], darkcolor=C["card2"], lightcolor=C["card2"], troughcolor=C["card"],
+                 focuscolor=C["card"], selectbackground=C["accent"], selectforeground="#111",
+                 insertcolor=C["text"], font=FONT)
+    st.configure("TFrame", background=C["card"])
+    st.configure("Card.TFrame", background=C["card"])
+    st.configure("Head.TFrame", background=C["card"])
+    for name, bg, fg, font in (("TLabel", C["card"], C["text"], FONT),
+                               ("Muted.TLabel", C["bg"], C["muted"], FONT),
+                               ("Card.TLabel", C["card"], C["text"], FONT),
+                               ("CardMuted.TLabel", C["card"], C["muted"], ("Segoe UI", 8)),
+                               ("H.TLabel", C["card"], C["text"], ("Segoe UI Semibold", 10)),
+                               ("Title.TLabel", C["card"], C["text"], ("Segoe UI Semibold", 11)),
+                               ("Ver.TLabel", C["card"], C["muted"], ("Segoe UI", 8)),
+                               ("Status.TLabel", C["card"], C["muted"], ("Segoe UI", 8))):
+        st.configure(name, background=bg, foreground=fg, font=font)
+    st.configure("Status.TLabel", padding=(10, 3))
+    st.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=(8, 6, 8, 0),
+                 bordercolor=C["card"], lightcolor=C["card"], darkcolor=C["card"])
+    st.configure("TNotebook.Tab", background=C["bg"], foreground=C["muted"], padding=(12, 4), borderwidth=0,
+                 bordercolor=C["bg"], lightcolor=C["bg"], darkcolor=C["bg"])
+    st.map("TNotebook.Tab", background=[("selected", C["card"]), ("active", C["card"])],
+           foreground=[("selected", C["text"]), ("active", C["text"])],
+           expand=[("selected", (0, 0, 0, 0))],
+           lightcolor=[("selected", C["card"])], bordercolor=[("selected", C["card"])])
+    st.configure("TButton", background=C["card2"], foreground=C["text"], padding=(10, 3), borderwidth=0,
+                 relief="flat", focuscolor=C["card2"])
+    st.map("TButton", background=[("disabled", C["card"]), ("active", C["line"])],
+           foreground=[("disabled", C["muted"])])
+    st.configure("Accent.TButton", background=C["accent"], foreground="#16130a", font=("Segoe UI Semibold", 9),
+                 focuscolor=C["accent"])
+    st.map("Accent.TButton", background=[("disabled", C["card2"]), ("active", C["accent2"])])
+    st.configure("Small.TButton", padding=(7, 0), font=("Segoe UI", 8))
+    st.configure("TCheckbutton", background=C["card"], foreground=C["text"], indicatorbackground=C["card2"],
+                 indicatorforeground="#16130a", indicatorrelief="flat", indicatormargin=(0, 0, 6, 0),
+                 padding=(0, 2), focuscolor=C["card"])
+    img_off, img_hover, img_on = _checkbox_images()
+    st.element_create("Modern.Checkbutton.indicator", "image", img_off,
+                      ("selected", img_on), ("active", img_hover), sticky="")
+    st.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        ("Modern.Checkbutton.indicator", {"side": "left", "sticky": ""}),
+        ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
+    st.map("TCheckbutton", background=[("active", C["card"])],
+           indicatorbackground=[("selected", C["accent"]), ("active", C["line"])],
+           foreground=[("disabled", C["muted"])])
+    st.configure("TEntry", fieldbackground=C["card2"], foreground=C["text"], bordercolor=C["line"],
+                 lightcolor=C["card2"], darkcolor=C["card2"], padding=(5, 2))
+    st.map("TEntry", bordercolor=[("focus", C["accent"])], lightcolor=[("focus", C["accent"])])
+    st.configure("TCombobox", fieldbackground=C["card2"], background=C["card2"], foreground=C["text"],
+                 arrowcolor=C["muted"], bordercolor=C["line"], lightcolor=C["card2"], darkcolor=C["card2"],
+                 padding=(5, 2))
+    st.map("TCombobox", fieldbackground=[("readonly", C["card2"])], foreground=[("readonly", C["text"])],
+           selectbackground=[("readonly", C["card2"])], selectforeground=[("readonly", C["text"])],
+           bordercolor=[("focus", C["accent"])], arrowcolor=[("active", C["text"])])
+    root.option_add("*TCombobox*Listbox.background", C["card2"])
+    root.option_add("*TCombobox*Listbox.foreground", C["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
+    root.option_add("*TCombobox*Listbox.selectForeground", "#16130a")
+    root.option_add("*TCombobox*Listbox.font", FONT)
+    root.option_add("*TCombobox*Listbox.borderWidth", 0)
+    st.configure("Vertical.TScrollbar", background=C["card2"], troughcolor=C["card"], bordercolor=C["card"],
+                 lightcolor=C["card2"], darkcolor=C["card2"], arrowcolor=C["muted"], gripcount=0, arrowsize=10)
+    st.map("Vertical.TScrollbar", background=[("active", C["line"])])
+
+
 # ================================================================ GUI
 class App:
     def __init__(self):
@@ -1211,21 +1336,40 @@ class App:
         self.root = tk.Tk()
         self.root.title(f"The Forge Macro v{VERSION}")
         self.update_info = None
-        self.root.geometry("880x640")
+        self.root.geometry("640x450")
+        self.root.minsize(580, 400)
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        apply_theme(self.root)
+        self.migrate_biome()
+
+        # header: title, status pill, start/stop
+        head = ttk.Frame(self.root, style="Head.TFrame", padding=(12, 8))
+        head.pack(fill="x")
+        ttk.Label(head, text="⚒  The Forge Macro", style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text=f"  v{VERSION}", style="Ver.TLabel").pack(side="left", pady=(3, 0))
+        hk = self.cfg["hotkeys"]
+        ttk.Button(head, text=f"Stop  {hk['stop'].upper()}", width=9,
+                   command=lambda: UI_Q.put("f_stop")).pack(side="right")
+        self.start_btn = ttk.Button(head, text=f"Start  {hk['start'].upper()}", style="Accent.TButton", width=9,
+                                    command=lambda: UI_Q.put("f_start"))
+        self.start_btn.pack(side="right", padx=6)
+        self.pill = tk.Label(head, text="STOPPED", bg=C["card2"], fg=C["muted"], padx=8, pady=1,
+                             font=("Segoe UI Semibold", 8))
+        self.pill.pack(side="right", padx=6)
+
+        self.status = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.status, style="Status.TLabel", anchor="w").pack(fill="x", side="bottom")
 
         nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=6, pady=6)
-        self.tab_rocks = ttk.Frame(nb)
-        self.tab_settings = ttk.Frame(nb)
-        self.tab_setup = ttk.Frame(nb)
-        self.tab_log = ttk.Frame(nb)
-        nb.add(self.tab_rocks, text="Rocks & Selling")
-        nb.add(self.tab_settings, text="Settings")
-        nb.add(self.tab_setup, text="Setup")
-        nb.add(self.tab_log, text="Log")
-        self.tab_update = ttk.Frame(nb)
-        nb.add(self.tab_update, text="Updates")
+        nb.pack(fill="both", expand=True)
+        self.tab_rocks = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        self.tab_settings = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        self.tab_setup = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        self.tab_log = ttk.Frame(nb, style="Card.TFrame", padding=6)
+        self.tab_update = ttk.Frame(nb, style="Card.TFrame", padding=10)
+        for tab, name in ((self.tab_rocks, "Mining"), (self.tab_settings, "Settings"), (self.tab_setup, "Tools"),
+                          (self.tab_log, "Log"), (self.tab_update, "Updates")):
+            nb.add(tab, text=name)
 
         self.build_rocks_tab()
         self.build_settings_tab()
@@ -1239,43 +1383,87 @@ class App:
         elif self.cfg.setdefault("update", {}).get("check_on_startup", True):
             self.check_updates(silent=True)
 
-        self.status = tk.StringVar()
-        ttk.Label(self.root, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
-
-        hk = self.cfg["hotkeys"]
         self.hotkeys = keyboard.Listener(on_press=self.on_hotkey)
         self.hotkeys.start()
-        log(f"Ready. Pick your rocks, then press {hk['start'].upper()} (in Roblox or here) to start. "
+        log(f"Ready. Pick a biome and ore veins, then press {hk['start'].upper()} (in Roblox or here) to start. "
             f"{hk['stop'].upper()} = emergency stop.")
         self.root.after(100, self.poll)
 
-    # ------------------------------------------------ Rocks tab
+    def migrate_biome(self):
+        """Veins must come from one biome; pick the biome holding most of the saved veins."""
+        sel = self.cfg.get("rocks_selected", [])
+        counts = {a: sum(r in rocks for r in sel) for a, rocks in self.db.areas.items()}
+        biome = self.cfg.get("biome")
+        if biome not in self.db.areas:
+            biome = max(counts, key=counts.get) if any(counts.values()) else next(iter(self.db.areas))
+        self.cfg["biome"] = biome
+        self.cfg["rocks_selected"] = [r for r in sel if r in self.db.areas[biome]]
+        save_config(self.cfg)
+
+    # ------------------------------------------------ Mining tab
+    def section(self, parent, title, right=None):
+        """Section header row (title on the left, optional widgets on the right)."""
+        row = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Label(row, text=title, style="H.TLabel").pack(side="left")
+        return row
+
     def build_rocks_tab(self):
+        t = self.tab_rocks
+        t.columnconfigure(0, weight=1)
+        t.rowconfigure(4, weight=1)
+
+        top = ttk.Frame(t, style="Card.TFrame")
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, text="Biome", style="H.TLabel").pack(side="left")
+        self.biome_var = tk.StringVar(value=self.cfg["biome"])
+        cb = ttk.Combobox(top, textvariable=self.biome_var, values=list(self.db.areas), state="readonly", width=24)
+        cb.pack(side="left", padx=10)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.change_biome())
+        ttk.Label(top, text="You can only mine veins from one biome at a time", style="CardMuted.TLabel").pack(side="left")
+
+        ttk.Label(t, text="Ore Veins", style="H.TLabel").grid(row=1, column=0, sticky="w", pady=(10, 2))
+        self.veins_frame = ttk.Frame(t, style="Card.TFrame")
+        self.veins_frame.grid(row=2, column=0, sticky="ew")
+
+        hdr = ttk.Frame(t, style="Card.TFrame")
+        hdr.grid(row=3, column=0, sticky="ew", pady=(10, 2))
+        ttk.Label(hdr, text="Auto-sell", style="H.TLabel").pack(side="left")
         self.sell_summary = tk.StringVar()
-        ttk.Label(self.tab_rocks, textvariable=self.sell_summary,
-                  font=("Segoe UI", 10, "bold")).pack(side="bottom", anchor="w", padx=6, pady=4)
-        left = ttk.LabelFrame(self.tab_rocks, text="Rocks you're mining")
-        left.pack(side="left", fill="both", expand=True, padx=4, pady=4)
-        right = ttk.LabelFrame(self.tab_rocks, text="Ores auto-sell will sell (untick to keep)")
-        right.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        ttk.Label(hdr, textvariable=self.sell_summary, style="CardMuted.TLabel").pack(side="left", padx=8, pady=(2, 0))
+        ttk.Button(hdr, text="None", style="Small.TButton", width=5, command=lambda: self.set_all_ores(False)).pack(side="right")
+        ttk.Button(hdr, text="All", style="Small.TButton", width=5, command=lambda: self.set_all_ores(True)).pack(side="right", padx=4)
 
-        rocks_inner = self.scrollable(left)
-        self.rock_vars, self.rock_imgs = {}, []
+        box = tk.Frame(t, bg=C["bg"], highlightthickness=1, highlightbackground=C["line"])
+        box.grid(row=4, column=0, sticky="nsew")
+        self.ores_inner = self.scrollable(box, bg=C["card"])
+        self.ore_vars, self.rock_vars, self.rock_imgs = {}, {}, []
+        self.build_veins()
+
+    def build_veins(self):
+        for w in self.veins_frame.winfo_children():
+            w.destroy()
         sel = set(self.cfg.get("rocks_selected", []))
-        for area, rocks in self.db.areas.items():
-            box = ttk.LabelFrame(rocks_inner, text=area)
-            box.pack(fill="x", padx=4, pady=3)
-            for rock, ores in rocks.items():
-                v = tk.BooleanVar(value=rock in sel)
-                self.rock_vars[rock] = v
-                img = self.rock_icon(rock)
-                ttk.Checkbutton(box, text=f"{rock}  ({len(ores)} ores)", variable=v, image=img,
-                                compound="left" if img else "none",
-                                command=self.refresh_ore_list).pack(anchor="w")
-
-        self.ores_inner = self.scrollable(right)
-        self.ore_vars = {}
+        self.rock_vars = {}
+        for i, (rock, ores) in enumerate(self.db.areas[self.cfg["biome"]].items()):
+            v = tk.BooleanVar(value=rock in sel)
+            self.rock_vars[rock] = v
+            img = self.rock_icon(rock)
+            ttk.Checkbutton(self.veins_frame, text=f"{rock}  · {len(ores)}", variable=v, image=img,
+                            compound="left" if img else "none", command=self.refresh_ore_list
+                            ).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 18))
         self.refresh_ore_list()
+
+    def change_biome(self):
+        if self.biome_var.get() == self.cfg["biome"]:
+            return
+        self.cfg["biome"] = self.biome_var.get()
+        self.cfg["rocks_selected"] = []
+        self.build_veins()
+
+    def set_all_ores(self, on):
+        for v in self.ore_vars.values():
+            v.set(on)
+        self.update_sell_summary()
 
     def rock_icon(self, rock):
         f = BASE / "images" / "rocks" / f"{rock}.png"
@@ -1283,19 +1471,21 @@ class App:
             return None
         try:
             img = tk.PhotoImage(file=str(f))
-            k = max(1, img.width() // 28)
+            k = max(1, img.width() // 18)
             img = img.subsample(k, k)
             self.rock_imgs.append(img)
             return img
         except tk.TclError:
             return None
 
-    def scrollable(self, parent):
-        canvas = tk.Canvas(parent, highlightthickness=0)
+    def scrollable(self, parent, bg=None):
+        bg = bg or C["card"]
+        canvas = tk.Canvas(parent, highlightthickness=0, bg=bg, bd=0)
         sb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas)
+        inner = ttk.Frame(canvas, style="Card.TFrame", padding=(8, 6))
         inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw")
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
         canvas.configure(yscrollcommand=sb.set)
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -1317,14 +1507,16 @@ class App:
         self.ore_vars = {}
         rocks = self.selected_rocks()
         ores = self.db.ores_for(rocks)
+        for c in range(3):
+            self.ores_inner.columnconfigure(c, weight=1, uniform="ores")
         if not ores:
-            ttk.Label(self.ores_inner, text="Tick at least one rock on the left.").pack(anchor="w")
-        for o in ores:
+            ttk.Label(self.ores_inner, text="Tick an ore vein above to see what it drops.",
+                      style="CardMuted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        for i, o in enumerate(ores):
             v = tk.BooleanVar(value=o not in keep)
             self.ore_vars[o] = v
-            src = [r for r in rocks if o in self.db.drops[r]]
-            ttk.Checkbutton(self.ores_inner, text=f"{o}   — {', '.join(src)}", variable=v,
-                            command=self.update_sell_summary).pack(anchor="w")
+            ttk.Checkbutton(self.ores_inner, text=o, variable=v, command=self.update_sell_summary
+                            ).grid(row=i // 3, column=i % 3, sticky="w")
         self.cfg["rocks_selected"] = rocks
         self.update_sell_summary()
         save_config(self.cfg)
@@ -1335,44 +1527,68 @@ class App:
             (keep.discard if v.get() else keep.add)(o)
         self.cfg["keep_ores"] = sorted(keep)
         save_config(self.cfg)
-        n = len(sell_list(self.cfg, self.db))
-        self.sell_summary.set(f"{len(self.selected_rocks())} rock(s) selected  •  {n} ore type(s) will be sold")
+        n, total = len(sell_list(self.cfg, self.db)), len(self.ore_vars)
+        self.sell_summary.set(f"selling {n} of {total} ores · untick to keep" if total else "")
 
     # ------------------------------------------------ Settings tab
-    FIELDS = [
-        ("Auto-sell enabled", ("sell", "enabled"), bool),
-        ("Sell every (minutes)", ("sell", "every_minutes"), float),
-        ("Also sell when the stash is full", ("sell", "when_stash_full"), bool),
-        ("Inventory key", ("sell", "inventory_key"), str),
-        ("Pickaxe hotbar key", ("mining", "equip_key"), str),
-        ("Swing hold (s)", ("mining", "hold_seconds"), float),
-        ("Swing release (s)", ("mining", "release_seconds"), float),
-        ("Use rock name/HP label to find rocks", ("mining", "rock_label_check"), bool),
-        ("Reposition when no rock seen for (s)", ("mining", "no_rock_seconds"), float),
-        ("Reposition when rock HP stops dropping for (s)", ("mining", "hp_stall_seconds"), float),
-        ("Reposition after no ore for (s)", ("mining", "no_ore_timeout_seconds"), float),
-        ("Pause when Roblox unfocused", ("general", "pause_when_unfocused"), bool),
-        ("OCR engine (windows / tesseract)", ("detection", "ocr_engine"), str),
-        ("Discord webhook URL (optional)", ("detection", "discord_webhook_url"), str),
-        ("Rare ores (comma separated)", ("detection", "rare_ores"), list),
+    GROUPS = [
+        ("Selling", [
+            ("Auto-sell", ("sell", "enabled"), bool),
+            ("Sell every (min)", ("sell", "every_minutes"), float),
+            ("Sell when stash is full", ("sell", "when_stash_full"), bool),
+            ("Inventory key", ("sell", "inventory_key"), str),
+        ]),
+        ("Mining", [
+            ("Pickaxe key", ("mining", "equip_key"), str),
+            ("Swing hold (s)", ("mining", "hold_seconds"), float),
+            ("Swing release (s)", ("mining", "release_seconds"), float),
+            ("Track rock HP label", ("mining", "rock_label_check"), bool),
+            ("Move if no rock for (s)", ("mining", "no_rock_seconds"), float),
+            ("Move if HP stalls for (s)", ("mining", "hp_stall_seconds"), float),
+            ("Move if no ore for (s)", ("mining", "no_ore_timeout_seconds"), float),
+        ]),
+        ("General", [
+            ("Pause when Roblox unfocused", ("general", "pause_when_unfocused"), bool),
+            ("OCR engine", ("detection", "ocr_engine"), ("windows", "tesseract")),
+        ]),
+        ("Alerts", [
+            ("Rare ores", ("detection", "rare_ores"), list),
+            ("Discord webhook", ("detection", "discord_webhook_url"), str),
+        ]),
     ]
+    FIELDS = [f for _, fs in GROUPS for f in fs]
 
     def build_settings_tab(self):
-        f = ttk.Frame(self.tab_settings)
-        f.pack(fill="both", expand=True, padx=10, pady=10)
+        t = self.tab_settings
+        t.columnconfigure(0, weight=1, uniform="s")
+        t.columnconfigure(1, weight=1, uniform="s")
         self.setting_vars = {}
-        for i, (label, (a, b), typ) in enumerate(self.FIELDS):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            val = self.cfg[a][b]
-            if typ is bool:
-                v = tk.BooleanVar(value=val)
-                ttk.Checkbutton(f, variable=v).grid(row=i, column=1, sticky="w")
-            else:
-                v = tk.StringVar(value=", ".join(val) if typ is list else str(val))
-                ttk.Entry(f, textvariable=v, width=60).grid(row=i, column=1, sticky="w")
-            self.setting_vars[(a, b)] = (v, typ)
-        ttk.Button(f, text="Save settings", command=self.save_settings).grid(
-            row=len(self.FIELDS), column=1, sticky="w", pady=10)
+        spots = {"Selling": (0, 0), "General": (1, 0), "Mining": (0, 1), "Alerts": (2, 0)}
+        for name, fields in self.GROUPS:
+            r, c = spots[name]
+            box = ttk.Frame(t, style="Card.TFrame")
+            box.grid(row=r, column=c, rowspan=2 if name == "Mining" else 1, columnspan=2 if name == "Alerts" else 1,
+                     sticky="nsew", padx=(0, 14) if c == 0 and name != "Alerts" else 0, pady=(0, 8))
+            box.columnconfigure(1, weight=1)
+            ttk.Label(box, text=name, style="H.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 3))
+            for i, (label, (a, b), typ) in enumerate(fields, start=1):
+                ttk.Label(box, text=label, style="Card.TLabel").grid(row=i, column=0, sticky="w", pady=2, padx=(0, 10))
+                val = self.cfg[a][b]
+                if typ is bool:
+                    v = tk.BooleanVar(value=val)
+                    ttk.Checkbutton(box, variable=v).grid(row=i, column=1, sticky="e")
+                elif isinstance(typ, tuple):
+                    v = tk.StringVar(value=val)
+                    ttk.Combobox(box, textvariable=v, values=typ, state="readonly", width=10).grid(row=i, column=1, sticky="e")
+                    typ = str
+                else:
+                    v = tk.StringVar(value=", ".join(val) if typ is list else str(val))
+                    wide = typ in (list,) or b == "discord_webhook_url"
+                    ttk.Entry(box, textvariable=v, width=8 if not wide else 40,
+                              justify="right" if not wide else "left").grid(row=i, column=1, sticky="ew" if wide else "e")
+                self.setting_vars[(a, b)] = (v, typ)
+        ttk.Button(t, text="Save settings", style="Accent.TButton", command=self.save_settings).grid(
+            row=3, column=1, sticky="e", pady=(4, 0))
 
     def save_settings(self):
         try:
@@ -1394,29 +1610,31 @@ class App:
 
     # ------------------------------------------------ Setup tab
     def build_setup_tab(self):
-        f = ttk.Frame(self.tab_setup)
-        f.pack(fill="both", expand=True, padx=10, pady=10)
-        ttk.Label(f, text="Nothing here is required: the macro finds the inventory, Sell window, ore tiles and "
-                          "rock labels by reading the screen. Use these to check it works before a long run.",
-                  wraplength=760, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        f = self.tab_setup
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="Nothing here is required — the macro finds the inventory, Sell window, ore tiles and "
+                          "rock labels by reading the screen. Use these to check things before a long run.",
+                  style="CardMuted.TLabel", wraplength=580, justify="left").grid(row=0, column=0, columnspan=2,
+                                                                               sticky="w", pady=(0, 8))
         mk = self.cfg["hotkeys"]["mark"].upper()
         rows = [
             ("Test sell (dry run)", self.test_sell,
              "Switches to Roblox, opens the inventory, picks your sell-list ores, then closes WITHOUT selling."),
-            ("Test rock + pickup detection (toggle)", self.toggle_test,
+            ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
             ("Read screen text (debug)", self.debug_screen,
              "Logs everything OCR can read in the Roblox window and saves logs/debug_screen.png."),
-            ("Set ore pickup popup region (optional)",
+            ("Set pickup popup region",
              lambda: tool_region(("detection", "region"), "ore popup region", "region_preview.png"),
              f"Default is the bottom-left feed. Hover corners + {mk} to override."),
-            ("Reset popup region to default", self.reset_popup_region, "Back to the bottom-left feed."),
+            ("Reset popup region", self.reset_popup_region, "Back to the bottom-left feed."),
         ]
         for i, (label, fn, hint) in enumerate(rows, start=1):
-            ttk.Button(f, text=label, width=38,
+            ttk.Button(f, text=label, width=30,
                        command=lambda fn=fn: threading.Thread(target=fn, daemon=True).start()
-                       ).grid(row=i, column=0, sticky="w", pady=4)
-            ttk.Label(f, text=hint, foreground="#555").grid(row=i, column=1, sticky="w", padx=8)
+                       ).grid(row=i, column=0, sticky="ew", pady=3)
+            ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
+                      ).grid(row=i, column=1, sticky="w", padx=10)
 
     def reset_popup_region(self):
         cfg = load_config()
@@ -1486,15 +1704,16 @@ class App:
 
     # ------------------------------------------------ Log tab
     def build_log_tab(self):
-        self.log_box = scrolledtext.ScrolledText(self.tab_log, state="disabled", font=("Consolas", 9))
+        self.log_box = scrolledtext.ScrolledText(self.tab_log, state="disabled", font=("Consolas", 9), bg=C["bg"],
+                                                 fg=C["text"], insertbackground=C["text"], relief="flat", bd=0,
+                                                 highlightthickness=0, padx=8, pady=6, wrap="word")
         self.log_box.pack(fill="both", expand=True)
 
     # ------------------------------------------------ Updates tab
     def build_update_tab(self):
-        f = ttk.Frame(self.tab_update, padding=14)
-        f.pack(fill="both", expand=True)
+        f = self.tab_update
         u = self.cfg.setdefault("update", {})
-        ttk.Label(f, text=f"Installed version: v{VERSION}", font=("Segoe UI", 11, "bold")).grid(
+        ttk.Label(f, text=f"Installed version  v{VERSION}", style="H.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(f, text="GitHub repo (owner/name):").grid(row=1, column=0, sticky="w", pady=6)
         self.repo_var = tk.StringVar(value=u.get("repo", DEFAULT_REPO))
@@ -1505,11 +1724,14 @@ class App:
         btns = ttk.Frame(f)
         btns.grid(row=3, column=0, columnspan=3, sticky="w", pady=10)
         ttk.Button(btns, text="Check for updates", command=lambda: self.check_updates(False)).pack(side="left")
-        self.update_btn = ttk.Button(btns, text="Update now", command=self.do_update, state="disabled")
+        self.update_btn = ttk.Button(btns, text="Update now", style="Accent.TButton", command=self.do_update,
+                                     state="disabled")
         self.update_btn.pack(side="left", padx=8)
         self.update_status = tk.StringVar(value="Not checked yet.")
-        ttk.Label(f, textvariable=self.update_status).grid(row=4, column=0, columnspan=3, sticky="w")
-        self.notes_box = scrolledtext.ScrolledText(f, height=14, width=90, state="disabled")
+        ttk.Label(f, textvariable=self.update_status, style="CardMuted.TLabel").grid(row=4, column=0, columnspan=3, sticky="w")
+        self.notes_box = scrolledtext.ScrolledText(f, height=10, width=70, state="disabled", bg=C["bg"], fg=C["text"],
+                                                   relief="flat", bd=0, highlightthickness=0, padx=8, pady=6,
+                                                   font=("Segoe UI", 9), wrap="word")
         self.notes_box.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=6)
         f.rowconfigure(5, weight=1)
         f.columnconfigure(2, weight=1)
@@ -1594,7 +1816,7 @@ class App:
         """Returns (errors, warnings) for the confirmation popup."""
         errs, warns = [], []
         if not cfg.get("rocks_selected"):
-            errs.append("No rocks selected (Rocks & Selling tab).")
+            errs.append("No ore veins selected (Mining tab).")
         ok, msg = ocr_status()
         if not ok:
             warns.append(msg + " - selling, rock labels and pickup counting need it.")
@@ -1611,24 +1833,23 @@ class App:
         ores = sell_list(cfg, self.db)
         hk = cfg["hotkeys"]["start"].upper()
 
-        w = tk.Toplevel(self.root)
+        w = tk.Toplevel(self.root, bg=C["card"])
         self.confirm_win = w
         w.title("Start macro?")
         w.attributes("-topmost", True)
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.cancel_confirm)
         w.bind("<Escape>", lambda e: self.cancel_confirm())
-        body = ttk.Frame(w, padding=14)
+        body = ttk.Frame(w, style="Card.TFrame", padding=(16, 12))
         body.pack(fill="both")
+        ttk.Label(body, text="Ready to start?", style="Title.TLabel").pack(anchor="w")
 
         def section(title, text, color=None):
-            ttk.Label(body, text=title, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 0))
-            lbl = tk.Label(body, text=text, justify="left", wraplength=460, anchor="w")
-            if color:
-                lbl.configure(fg=color)
-            lbl.pack(anchor="w")
+            ttk.Label(body, text=title.upper(), style="CardMuted.TLabel").pack(anchor="w", pady=(10, 1))
+            tk.Label(body, text=text, justify="left", wraplength=420, anchor="w", bg=C["card"],
+                     fg=color or C["text"], font=FONT).pack(anchor="w")
 
-        section("Mining", ", ".join(cfg["rocks_selected"]) or "(none)")
+        section("Mining", f"{cfg.get('biome', '')}: " + (", ".join(cfg["rocks_selected"]) or "(no veins)"))
         when = f"every {cfg['sell']['every_minutes']:g} min" + (" + when the stash is full"
                                                                  if cfg["sell"].get("when_stash_full", True) else "")
         sell_txt = (f"Through the inventory ('{cfg['sell']['inventory_key'].upper()}'), {when} — "
@@ -1646,15 +1867,15 @@ class App:
                 f"{m['hp_stall_seconds']:g}s / no ore {m['no_ore_timeout_seconds']:g}s\n"
                 f"Rare-ore alerts: {', '.join(cfg['detection']['rare_ores']) or 'none'}")
         if warns:
-            section("Warnings", "\n".join("• " + x for x in warns), "#b36b00")
+            section("Warnings", "\n".join("• " + x for x in warns), C["warn"])
         if errs:
-            section("Can't start", "\n".join("• " + x for x in errs), "#c00000")
+            section("Can't start", "\n".join("• " + x for x in errs), C["bad"])
 
-        btns = ttk.Frame(body)
+        btns = ttk.Frame(body, style="Card.TFrame")
         btns.pack(fill="x", pady=(14, 0))
-        start = ttk.Button(btns, text=f"Start  ({hk})", command=self.do_start)
+        start = ttk.Button(btns, text=f"Start  {hk}", style="Accent.TButton", command=self.do_start)
         start.pack(side="right")
-        ttk.Button(btns, text="Cancel  (Esc)", command=self.cancel_confirm).pack(side="right", padx=6)
+        ttk.Button(btns, text="Cancel  Esc", command=self.cancel_confirm).pack(side="right", padx=6)
         if errs:
             start.state(["disabled"])
         self.confirm_errors = bool(errs)
@@ -1724,14 +1945,17 @@ class App:
             self.log_box.insert("end", "\n".join(lines) + "\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
-        state = "RUNNING" if self.running() else "STOPPED"
+        state = "RUNNING" if self.running() else ("TESTING" if self.test_detector else "STOPPED")
+        pill = {"RUNNING": (C["ok"], "#0b1a10"), "TESTING": (C["accent"], "#16130a")}.get(state, (C["card2"], C["muted"]))
+        if self.pill.cget("text") != state:
+            self.pill.configure(text=state, bg=pill[0], fg=pill[1])
         extra = ""
         if self.running() and self.macro.next_sell and self.cfg["sell"]["enabled"]:
             secs = max(0, int(self.macro.next_sell - time.monotonic()))
-            extra = f" | next sell {secs // 60}:{secs % 60:02d}"
+            extra = f"   \u00b7   next sell {secs // 60}:{secs % 60:02d}"
         if (self.running() or self.test_detector) and self.stats.rock:
-            extra += f" | {self.stats.rock}" + (f" {self.stats.rock_hp:,} HP" if self.stats.rock_hp else "")
-        self.status.set(f" {state}{extra} | {self.stats.summary()}")
+            extra += f"   \u00b7   {self.stats.rock}" + (f" {self.stats.rock_hp:,} HP" if self.stats.rock_hp else "")
+        self.status.set(f"{self.stats.summary()}{extra}")
         self.root.after(100, self.poll)
 
     def quit(self):

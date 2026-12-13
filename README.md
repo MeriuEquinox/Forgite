@@ -10,7 +10,7 @@ Running from source: `pip install -r requirements.txt`, then `python forge_macro
 OCR needs an English language pack, which most Windows installs already have. If the macro says OCR is unavailable, add English under Settings > Time & language > Language.
 
 ## Use
-1. Go to **Rocks & Selling** and tick the rocks you're mining. The right side lists every ore those rocks drop, and each of them gets sold. Untick any ore you want to keep.
+1. On the **Mining** tab, pick your **Biome** from the dropdown, then tick the **Ore Veins** you're mining (you can tick more than one vein in the same biome). The **Auto-sell** list shows every ore those veins drop, and each of them gets sold. Untick any ore you want to keep.
 2. Stand at your rocks with the pickaxe slot (hotbar **2** by default) and press **F1**. A confirmation popup shows your rocks, the ores it will sell and your settings. Press **F1** again or click **Start**.
 3. **F1** pauses, and **F8** stops immediately and releases every key.
 
