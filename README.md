@@ -24,7 +24,9 @@ No setup is required. To check things work before a long run, the **Setup** tab 
 - **Stays in place** and keeps swinging at the rocks in front of you, so it mines them again as they respawn (about every 45s). It shows the rock name and HP it reads (for example "Hana Pebble 12,600 HP") in the status bar. Moving to find rocks is off by default (Settings > Mining > Move to find rocks) because the macro can't yet reliably tell when a rock is gone.
 - **Sells through the inventory.** It presses T, clicks SELL and opens the **Ores** tab. Then it scrolls through the grid from the top, clicks every tile whose name is on your sell list, clicks **Sell**, and confirms with **YES**. Ores you don't have are skipped. Kept ores and anything not on the list are never touched.
 - **Sells on a timer** (every 10 minutes by default), and also **right away when the stash is full**. It detects the full stash from the red "You have filled all the available slots" message. If the stash is full and nothing in it can be sold, the macro stops and alerts you.
-- **Counts ore pickups** from the bottom-left feed, logs them to `logs/ores.csv`, and beeps (with an optional Discord message) on rare ores.
+- **Counts ore pickups** from the bottom-left feed, logs them to `logs/ores.csv`, and beeps on rare ores.
+- **Discord webhook** (Settings > Alerts): rare-ore pings (bursts grouped into one message), an hourly summary, and errors with a screenshot of the Roblox window. Tools > Test Discord webhook sends one of each.
+- **Equips the pickaxe once** when you first start; it never presses the hotbar key again, since that key toggles the pickaxe off.
 
 ## Rock data
 `rocks.json` maps each rock to the ores it drops. It covers 29 rocks: Stonewake's Cross, Forgotten Kingdom, Goblin Cave, Frostspire Expanse, Raven Cave, and Crimson Sakura (Bamboo and Holy Tree rocks). If the game adds rocks, edit the file. Updates also refresh it.

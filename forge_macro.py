@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.6.4"
+VERSION = "2.7.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -644,11 +644,27 @@ class RockWatcher:
             name = " ".join(name_words).strip()
             if not name:
                 continue
-            rock = self.matcher.match(name) or name
+            rock = self.resolve(name)
             d = (b[0] - cx) ** 2 + (b[1] - cy) ** 2
             if best is None or d < best[0]:
                 best = (d, rock, hp)
         return (best[1], best[2]) if best else (None, None)
+
+    def resolve(self, name):
+        """Rock name from (possibly partial) OCR text. 'Crystal' alone becomes 'Floating Crystal' when
+        that's the selected vein ending in 'Crystal'; unknown text is returned as-is."""
+        exact = self.matcher.best(name)
+        if exact:
+            return exact
+        a = norm_name(name)
+        if len(a) >= 4:
+            cands = [r for r in self.matcher.lower.values() if a in norm_name(r)]
+            selected = [r for r in cands if r in self.cfg.get("rocks_selected", [])]
+            if len(selected) == 1:
+                return selected[0]
+            if len(cands) == 1:
+                return cands[0]
+        return name  # unknown rock (events like Comet Rock): show what was read, don't guess
 
     def run(self):
         while not self.stop_evt.is_set():
@@ -670,12 +686,119 @@ class RockWatcher:
         self.stop_evt.set()
 
 
+# ================================================================ Discord notifications
+class Notifier:
+    """Discord webhook: batched rare-ore pings, hourly summaries, and errors with a screenshot."""
+    AMBER, RED, GREEN = 0xF59E0B, 0xEF4444, 0x22C55E
+
+    def __init__(self):
+        self.cfg = None
+        self.pending = Counter()
+        self.lock = threading.Lock()
+        self.last_error = {}
+        threading.Thread(target=self._flusher, daemon=True).start()
+
+    def opt(self, key, default=True):
+        return bool(self.cfg and self.cfg.get("webhook", {}).get(key, default))
+
+    @property
+    def url(self):
+        return (self.cfg or {}).get("detection", {}).get("discord_webhook_url", "").strip()
+
+    def post(self, embed, png=None, content=None):
+        """Send one message (in the background). png: encoded PNG bytes attached and shown in the embed."""
+        url = self.url
+        if not url:
+            return
+        embed = dict(embed, footer={"text": f"Forgite v{VERSION}"},
+                     timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
+        payload = {"username": "Forgite", "embeds": [embed]}
+        if content:
+            payload["content"] = content
+
+        def send():
+            try:
+                if png is None:
+                    body, ctype = json.dumps(payload).encode(), "application/json"
+                else:
+                    payload["embeds"][0]["image"] = {"url": "attachment://screenshot.png"}
+                    boundary = "----forgite" + str(int(time.time() * 1000))
+                    parts = [
+                        f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
+                        f"Content-Type: application/json\r\n\r\n".encode() + json.dumps(payload).encode() + b"\r\n",
+                        f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; "
+                        f"filename=\"screenshot.png\"\r\nContent-Type: image/png\r\n\r\n".encode() + png + b"\r\n",
+                        f"--{boundary}--\r\n".encode()]
+                    body, ctype = b"".join(parts), f"multipart/form-data; boundary={boundary}"
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype,
+                                                                      "User-Agent": f"Forgite/{VERSION}"})
+                urllib.request.urlopen(req, timeout=15)
+            except Exception as e:
+                log(f"Webhook failed: {e}")
+        threading.Thread(target=send, daemon=True).start()
+
+    # --- rare ores: collected for a few seconds so a burst becomes one message
+    def rare(self, ore, n):
+        if self.opt("rare"):
+            with self.lock:
+                self.pending[ore] += n
+
+    def _flusher(self):
+        while True:
+            time.sleep(8)
+            with self.lock:
+                batch, self.pending = self.pending, Counter()
+            if batch:
+                lines = "\n".join(f"**{o}** x{n}" for o, n in batch.most_common())
+                self.post({"title": "\U0001f48e Rare ore" + ("s" if len(batch) > 1 else ""),
+                           "description": lines, "color": self.AMBER})
+
+    # --- errors: screenshot of the Roblox window; the same error at most once every 2 minutes
+    def error(self, message):
+        if not self.opt("errors"):
+            return
+        now = time.monotonic()
+        if now - self.last_error.get(message, -1e9) < 120:
+            return
+        self.last_error[message] = now
+        png = None
+        if self.opt("screenshots"):
+            try:
+                ok, buf = cv2.imencode(".png", grab(roblox_rect()))
+                png = buf.tobytes() if ok else None
+            except Exception:
+                png = None
+        self.post({"title": "⚠️ Forgite error", "description": message, "color": self.RED}, png)
+
+    # --- hourly summary
+    def summary(self, stats, hour_counts, hour_sold, minutes):
+        if not self.opt("hourly_summary"):
+            return
+        total = sum(hour_counts.values())
+        mined = "\n".join(f"{o}: {n}" for o, n in hour_counts.most_common(15)) or "nothing picked up"
+        sold = ", ".join(f"{o}" for o in hour_sold) or "nothing"
+        fields = [
+            {"name": f"Mined ({total})", "value": mined[:1000], "inline": True},
+            {"name": "Session", "value": stats.summary()[:1000], "inline": True},
+            {"name": "Sold", "value": sold[:1000], "inline": False},
+        ]
+        if stats.rock:
+            fields.append({"name": "Mining", "value": stats.rock, "inline": True})
+        self.post({"title": f"⏱️ Hourly summary ({minutes:.0f} min)", "color": self.GREEN,
+                   "fields": fields})
+
+
+NOTIFY = Notifier()
+
+
 # ================================================================ stats / alerts
 class Stats:
     def __init__(self):
         self.cfg = None
         self.counts = Counter()
         self.sold = Counter()
+        self.hour_counts = Counter()
+        self.hour_sold = Counter()
         self.start = time.monotonic()
         self.last_ore_time = time.monotonic()
         self.lock = threading.Lock()
@@ -691,6 +814,7 @@ class Stats:
     def add(self, ore, n):
         with self.lock:
             self.counts[ore] += n
+            self.hour_counts[ore] += n
             self.last_ore_time = time.monotonic()
         with open(self.csv_path, "a", newline="") as f:
             csv.writer(f).writerow([dt.datetime.now().isoformat(timespec="seconds"), ore, n])
@@ -721,17 +845,11 @@ class Stats:
                 winsound.Beep(1200, 250)
             except Exception:
                 pass
-        url = self.cfg["detection"].get("discord_webhook_url")
-        if url:
-            def send():
-                try:
-                    body = json.dumps({"content": f"Rare ore: **{ore}** x{n}" if n else f"Forgite: {ore}"}).encode()
-                    req = urllib.request.Request(url, data=body, headers={
-                        "Content-Type": "application/json", "User-Agent": "Forgite"})
-                    urllib.request.urlopen(req, timeout=8)
-                except Exception as e:
-                    log(f"Webhook failed: {e}")
-            threading.Thread(target=send, daemon=True).start()
+        NOTIFY.cfg = self.cfg
+        if n:
+            NOTIFY.rare(ore, n)
+        else:
+            NOTIFY.error(ore)
 
     def summary(self):
         mins = (time.monotonic() - self.start) / 60
@@ -760,10 +878,14 @@ def key_name(k):
 
 
 # ================================================================ the macro
+EQUIPPED_ONCE = {"done": False}
+
+
 class Macro:
     def __init__(self, cfg, db, stats):
         self.cfg, self.db, self.stats = cfg, db, stats
         stats.cfg = cfg
+        NOTIFY.cfg = cfg
         self.sell_ores = sell_list(cfg, db)
         self.matcher = OreMatcher(db.all_ores() + cfg.get("extra_ores", []))
         self.running = threading.Event()
@@ -912,7 +1034,7 @@ class Macro:
         try:
             return self._sell()
         except Exception as e:
-            log(f"Sell failed: {e} - closing the menus and going back to mining.")
+            self.fail(f"Sell failed: {e} - closing the menus and going back to mining.")
             try:
                 self.close_menus()
             except Exception:
@@ -936,7 +1058,7 @@ class Macro:
             pdi.press(s["inventory_key"])
             sc = self.ui_wait_for(lambda x: stash_open(x) or sell_open(x))
             if not sc:
-                log(f"Inventory didn't open (pressed '{s['inventory_key']}'). Skipping this sell.")
+                self.fail(f"Inventory didn't open (pressed '{s['inventory_key']}'). Skipping this sell.")
                 return 0
 
         # 2) SELL button -> Sell Items window
@@ -949,13 +1071,17 @@ class Macro:
                 b = craft[0]
                 target = (int(center(b)[0] - 2.0 * (b[2] - b[0])), center(b)[1])
             else:
-                log("Couldn't find the SELL button in the inventory. Visible text: " + " | ".join(sc.dump()[:12]))
+                self.fail("Couldn't find the SELL button in the inventory.")
                 self.close_menus()
                 return 0
-            roblox_click(*target)
-            sc = self.ui_wait_for(sell_open)
+            for attempt in range(3):
+                roblox_click(*target)
+                sc = self.ui_wait_for(sell_open, timeout=3)
+                if sc:
+                    break
+                log("Sell window didn't open yet - clicking SELL again.")
             if not sc:
-                log("Sell window didn't open.")
+                self.fail("Sell window didn't open after 3 tries.")
                 self.close_menus()
                 return 0
 
@@ -976,7 +1102,7 @@ class Macro:
         top = int(max(b[3] for _, b in rarity) + 4) if rarity else int(win[1] + win[3] * 0.33)
         bottom = int(min(b[1] for _, b in hover) - 2) if hover else int(win[1] + win[3] * 0.69)
         if bottom - top < 80:
-            log("Couldn't locate the item grid in the Sell window.")
+            self.fail("Couldn't locate the item grid in the Sell window.")
             self.close_menus()
             return 0
         grid = [win[0], top, win[2], bottom - top]
@@ -1040,25 +1166,34 @@ class Macro:
         elif picked:
             sell_btn = [b for w, b in sc.words() if w == "Sell"]
             if not sell_btn:
-                log("Couldn't find the Sell button.")
+                self.fail("Couldn't find the Sell button.")
             else:
                 roblox_click(*center(max(sell_btn, key=lambda b: b[1])))
                 conf = self.ui_wait_for(lambda x: confirm_yes(x) is not None, timeout=4)
                 if not conf:
-                    log("The sell confirmation (YES/NO) didn't appear - nothing was sold.")
+                    self.fail("The sell confirmation (YES/NO) didn't appear - nothing was sold.")
                 else:
                     roblox_click(*confirm_yes(conf))
                     gone = self.ui_wait_for(lambda x: confirm_yes(x) is None, timeout=4)
                     log("Sold." if gone else "Clicked YES, but the confirmation is still showing.")
                     for o in picked:
                         self.stats.sold[o] += 1
+                        self.stats.hour_sold[o] += 1
         self.close_menus()
         return len(picked)
 
+    def fail(self, message):
+        """Log a problem and send it to Discord with a screenshot of what's on screen right now."""
+        log(message)
+        NOTIFY.error(message)
+
     def equip(self):
+        """Equip the pickaxe once per app session. The hotbar key toggles it, so pressing it again
+        (e.g. after a sell) would unequip it."""
         k = self.cfg["mining"].get("equip_key")
-        if k:
+        if k and not EQUIPPED_ONCE["done"]:
             pdi.press(k)
+            EQUIPPED_ONCE["done"] = True
             self.wait(0.3)
 
     # --- main loop
@@ -1073,7 +1208,7 @@ class Macro:
         m, s = self.cfg["mining"], self.cfg["sell"]
         self.next_sell = time.monotonic() + s["every_minutes"] * 60
         last_sell_end, empty_full_sells = 0.0, 0
-        last_summary = time.monotonic()
+        last_summary = last_hourly = time.monotonic()
         now = time.monotonic()
         self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = now
         selected = set(self.cfg.get("rocks_selected", []))
@@ -1096,19 +1231,18 @@ class Macro:
                 if full:
                     log("Stash full - selling now.")
                 n = self.sell()
-                self.equip()
                 last_sell_end = time.monotonic()
                 self.next_sell = last_sell_end + s["every_minutes"] * 60
                 self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = last_sell_end
                 empty_full_sells = empty_full_sells + 1 if (full and n == 0) else 0
                 if empty_full_sells >= 2:
-                    log("Stash is full and nothing in it is on your sell list - stopping the macro.")
-                    self.stats.alert("Stash full (nothing sellable)", 0)
+                    self.fail("Stash is full and nothing in it is on your sell list - stopping the macro.")
                     break
                 continue
 
             # --- is there still a rock, and is it taking damage?
-            if self.stats.rock and self.stats.rock != warned_rock and selected and self.stats.rock not in selected:
+            if self.stats.rock and self.stats.rock != warned_rock and selected and self.stats.rock not in selected \
+                    and self.stats.rock in self.db.drops:
                 log(f"Note: you're mining {self.stats.rock}, which isn't in your selected rocks - "
                     "its ores won't be sold unless you tick it.")
                 warned_rock = self.stats.rock
@@ -1130,6 +1264,10 @@ class Macro:
             if now - last_summary > 60:
                 log("STATS " + self.stats.summary())
                 last_summary = now
+            if now - last_hourly >= 3600:
+                NOTIFY.summary(self.stats, self.stats.hour_counts, self.stats.hour_sold, (now - last_hourly) / 60)
+                self.stats.hour_counts, self.stats.hour_sold = Counter(), Counter()
+                last_hourly = now
         self.release_all()
 
     def start(self, body_fn=None):
@@ -1141,7 +1279,7 @@ class Macro:
             try:
                 (body_fn or self.loop)()
             except Exception as e:
-                log(f"Macro crashed: {e}")
+                self.fail(f"Macro crashed: {e}")
                 try:
                     self.close_menus()
                 except Exception:
@@ -1521,6 +1659,14 @@ class App:
         if upd.get("repo", "").lower() in ("meriuequinox/forge-macro", ""):
             upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
             save_config(self.cfg)
+        if not self.cfg.get("migrated_270"):  # 2.7.0: webhook options, Floating Crystal ores count as rare
+            wh = self.cfg.setdefault("webhook", {})
+            for k in ("rare", "hourly_summary", "errors", "screenshots"):
+                wh.setdefault(k, True)
+            fc = RockDB().drops.get("Floating Crystal", [])
+            self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(fc))
+            self.cfg["migrated_270"] = True
+            save_config(self.cfg)
         if not self.cfg.get("migrated_262"):  # 2.6.2: movement off (can't reliably tell a rock is gone)
             self.cfg["mining"]["move_enabled"] = False
             self.cfg["migrated_262"] = True
@@ -1765,6 +1911,9 @@ class App:
         ("Alerts", [
             ("Rare ores", ("detection", "rare_ores"), list),
             ("Discord webhook", ("detection", "discord_webhook_url"), str),
+            ("Rare ores", ("webhook", "rare"), bool),
+            ("Hourly summary", ("webhook", "hourly_summary"), bool),
+            ("Errors + screenshot", ("webhook", "errors"), bool),
         ]),
     ]
     FIELDS = [f for _, fs in GROUPS for f in fs]
@@ -1782,6 +1931,19 @@ class App:
                      sticky="nsew", padx=(0, 14) if c == 0 and name != "Alerts" else 0, pady=(0, 8))
             box.columnconfigure(1, weight=1)
             ttk.Label(box, text=name, style="H.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 3))
+            if name == "Alerts":
+                ttk.Button(box, text="Save settings", style="Accent.TButton", command=self.save_settings
+                           ).grid(row=0, column=1, sticky="e")
+            if name == "Alerts":  # Discord switches share one row so the tab fits without scrolling
+                toggles = [f for f in fields if f[2] is bool]
+                fields = [f for f in fields if f[2] is not bool]
+                row = ttk.Frame(box, style="Card.TFrame")
+                row.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+                ttk.Label(row, text="Send to Discord:", style="Card.TLabel").pack(side="left", padx=(0, 10))
+                for label, (a, b), typ in toggles:
+                    v = tk.BooleanVar(value=self.cfg.get(a, {}).get(b, True))
+                    ttk.Checkbutton(row, text=label, variable=v).pack(side="left", padx=(0, 14))
+                    self.setting_vars[(a, b)] = (v, typ)
             for i, (label, (a, b), typ) in enumerate(fields, start=1):
                 ttk.Label(box, text=label, style="Card.TLabel").grid(row=i, column=0, sticky="w", pady=2, padx=(0, 10))
                 val = self.cfg[a][b]
@@ -1798,8 +1960,7 @@ class App:
                     ttk.Entry(box, textvariable=v, width=8 if not wide else 40,
                               justify="right" if not wide else "left").grid(row=i, column=1, sticky="ew" if wide else "e")
                 self.setting_vars[(a, b)] = (v, typ)
-        ttk.Button(t, text="Save settings", style="Accent.TButton", command=self.save_settings).grid(
-            row=3, column=1, sticky="e", pady=(4, 0))
+
 
     def save_settings(self):
         try:
@@ -1836,6 +1997,8 @@ class App:
              "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
+            ("Test Discord webhook", self.test_webhook,
+             "Sends a test rare-ore ping, an hourly summary and an error with a screenshot to your webhook."),
             ("Read screen text (debug)", self.debug_screen,
              "Logs everything OCR can read in the Roblox window and saves logs/debug_screen.png."),
             ("Set pickup popup region",
@@ -1849,6 +2012,22 @@ class App:
                        ).grid(row=i, column=0, sticky="ew", pady=3)
             ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
                       ).grid(row=i, column=1, sticky="w", padx=10)
+
+    def test_webhook(self):
+        cfg = load_config()
+        if not cfg["detection"].get("discord_webhook_url", "").strip():
+            log("Add your Discord webhook URL in Settings > Alerts first.")
+            return
+        NOTIFY.cfg = cfg
+        NOTIFY.post({"title": "\U0001f48e Rare ore (test)", "description": "**Sanctis** x1\n**Voidstar** x1",
+                     "color": Notifier.AMBER})
+        demo = Counter({"Sanctis": 11, "Moltenfrost": 3, "Malachite": 3})
+        NOTIFY.summary(self.stats, demo, Counter({"Snowite": 1, "Galestor": 1}), 60)
+        focus_roblox()
+        time.sleep(0.6)
+        NOTIFY.last_error.clear()
+        NOTIFY.error("Test error - this is what an error alert looks like.")
+        log("Sent 3 test messages to the webhook (check Discord).")
 
     def reset_popup_region(self):
         cfg = load_config()

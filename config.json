@@ -60,23 +60,35 @@
     "template_threshold": 0.85,
     "discord_webhook_url": "",
     "rare_ores": [
+      "Aqujade",
       "Arcane Crystal",
+      "Crimsonite",
+      "Cryptex",
       "Darkryte",
       "Demonite",
+      "Etherealite",
       "Eye Ore",
       "Fireite",
       "Galaxite",
+      "Galestor",
       "Gargantuan",
       "Heavenite",
       "Heavenly Orb",
+      "Iceite",
       "Lightite",
       "Lucky Cat",
       "Magmaite",
+      "Malachite",
       "Meteorite",
+      "Moltenfrost",
       "Mythril",
       "Onyx",
       "Rainbow Crystal",
-      "Uranium"
+      "Sanctis",
+      "Snowite",
+      "Suryafal",
+      "Uranium",
+      "Voidstar"
     ],
     "ocr_engine": "windows",
     "popup_region_frac": [
@@ -90,5 +102,11 @@
   "update": {
     "repo": "MeriuEquinox/Forgite",
     "check_on_startup": true
+  },
+  "webhook": {
+    "rare": true,
+    "hourly_summary": true,
+    "errors": true,
+    "screenshots": true
   }
 }
