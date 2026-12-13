@@ -1159,8 +1159,19 @@ def pending_exe_update():
     """A ForgeMacro.new.exe left by an interrupted update, or None."""
     if not getattr(sys, "frozen", False):
         return None
-    new = Path(sys.executable).with_name(Path(sys.executable).stem + ".new.exe")
-    return new if new.exists() and new.stat().st_size > 10_000_000 else None
+    exe = Path(sys.executable)
+    if exe.stem.endswith(".new"):  # running the leftover itself - nothing to finish
+        return None
+    new = exe.with_name(exe.stem + ".new.exe")
+    if not new.exists():
+        return None
+    if new.stat().st_mtime <= exe.stat().st_mtime or new.stat().st_size < 10_000_000:
+        try:  # older than (or same as) the installed exe: stale leftover
+            new.unlink()
+        except OSError:
+            pass
+        return None
+    return new
 
 
 def apply_update(info):
