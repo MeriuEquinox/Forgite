@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -802,6 +802,12 @@ NOTIFY = Notifier()
 
 
 # ================================================================ hunting (rocks that spawn in random spots)
+def real_drop(before, after):
+    """True if HP went down by a believable amount. A huge jump (8,500 -> 500) is an OCR misread
+    (a lost digit), not a few seconds of mining."""
+    return bool(before and after and 0 < before - after <= before * 0.4)
+
+
 class Hunter:
     """
     Finds target rocks by their "<name> <hp> HP" label, turns the camera to face the closest one
@@ -925,7 +931,7 @@ class Hunter:
             return True
         labs = self.look()
         now = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
-        return bool(now and t["hp"] and now["hp"] and now["hp"] < t["hp"])
+        return bool(now and real_drop(t["hp"], now["hp"]))
 
     def approach(self, t):
         self.steps += 1
@@ -957,7 +963,7 @@ class Hunter:
                 log(f"  hunt: {t['name']} done")
                 self.last, self.steps = None, 0
                 return True
-            if cur["hp"] and (hp is None or cur["hp"] < hp):
+            if cur["hp"] and (hp is None or real_drop(hp, cur["hp"])):
                 hp, hp_t = cur["hp"], self.now()
             elif self.now() - hp_t > self.h["mine_stall_seconds"]:
                 log(f"  hunt: {t['name']} HP stopped dropping - moving closer")
