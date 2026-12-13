@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -1135,24 +1135,39 @@ def merge_defaults(user, defaults):
     return user
 
 
-def swap_exe_and_restart(new):
-    """Replace the running exe with *new* once it's unlocked, then start it (runs a hidden .bat)."""
+def clean_env():
+    """Environment for starting a *separate* copy of the exe. A PyInstaller app exports _PYI_*/_MEIPASS2
+    variables that point at its own temp unpack folder; a new process that inherits them tries to load
+    Python from that folder, which is deleted when this one exits ("Failed to load Python DLL")."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI_", "_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def run_bat_detached(name, body):
+    """Write a .bat next to the exe and run it hidden with a clean environment; it deletes itself."""
     exe = Path(sys.executable)
-    bat = exe.with_name("_update.bat")
-    bat.write_text(
-        "@echo off\r\n"
-        "set tries=0\r\n"
-        ":retry\r\n"
-        "ping -n 2 127.0.0.1 >nul\r\n"
-        f"move /Y \"{new}\" \"{exe}\" >nul 2>&1 && goto ok\r\n"
-        "set /a tries+=1\r\n"
-        "if %tries% lss 60 goto retry\r\n"
-        "goto end\r\n"
-        ":ok\r\n"
-        f"start \"\" \"{exe}\"\r\n"
-        ":end\r\n"
-        "(goto) 2>nul & del \"%~f0\"\r\n")
-    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000, cwd=str(exe.parent))
+    bat = exe.with_name(name)
+    bat.write_text("@echo off\r\n" + body + "(goto) 2>nul & del \"%~f0\"\r\n")
+    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000 | 0x00000200,  # no window, new group
+                     cwd=str(exe.parent), env=clean_env(), close_fds=True)
+
+
+def swap_exe_and_restart(new):
+    """Replace the running exe with *new* once it's unlocked, then start it."""
+    exe = Path(sys.executable)
+    run_bat_detached("_update.bat",
+                     "set tries=0\r\n"
+                     ":retry\r\n"
+                     "ping -n 2 127.0.0.1 >nul\r\n"
+                     f"move /Y \"{new}\" \"{exe}\" >nul 2>&1 && goto ok\r\n"
+                     "set /a tries+=1\r\n"
+                     "if %tries% lss 60 goto retry\r\n"
+                     "goto end\r\n"
+                     ":ok\r\n"
+                     "ping -n 2 127.0.0.1 >nul\r\n"
+                     f"start \"\" \"{exe}\"\r\n"
+                     ":end\r\n")
 
 
 def pending_exe_update():
@@ -1199,7 +1214,7 @@ def apply_update(info):
     for fname in UPDATE_FILES:
         if fname in names and fname != "rocks.json":
             (BASE / fname).write_bytes(z.read(names[fname]))
-    return lambda: subprocess.Popen([sys.executable, str(BASE / "forge_macro.py")], cwd=str(BASE))
+    return lambda: subprocess.Popen([sys.executable, str(BASE / "forge_macro.py")], cwd=str(BASE), env=clean_env())
 
 
 # ================================================================ theme
@@ -1987,16 +2002,26 @@ class App:
         self.root.mainloop()
 
 
-def selftest():
-    """Used by the release build to prove the packaged exe starts: writes logs/selftest.txt and exits."""
+def selftest(name="selftest.txt"):
+    """Used by the release build to prove the packaged exe starts: writes logs/<name> and exits."""
     ok, msg = ocr_status()
     info = {"version": VERSION, "cv2": cv2.__version__, "numpy": np.__version__, "ocr": msg,
             "rocks": len(RockDB().drops), "frozen": bool(getattr(sys, "frozen", False))}
-    (LOG_DIR / "selftest.txt").write_text(json.dumps(info))
+    (LOG_DIR / name).write_text(json.dumps(info))
     print(json.dumps(info))
 
 
 if __name__ == "__main__":
+    if "--selftest-child" in sys.argv:
+        selftest("selftest_child.txt")
+        sys.exit(0)
+    if "--selftest-relaunch" in sys.argv:
+        # mimic an update restart: start a new copy after this one has exited and its temp folder is gone
+        selftest()
+        if getattr(sys, "frozen", False):
+            run_bat_detached("_relaunch_test.bat", "ping -n 4 127.0.0.1 >nul\r\n"
+                             f"start \"\" \"{sys.executable}\" --selftest-child\r\n")
+        sys.exit(0)
     if "--selftest" in sys.argv:
         selftest()
         sys.exit(0)
