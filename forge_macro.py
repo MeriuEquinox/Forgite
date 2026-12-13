@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.6.2"
+VERSION = "2.6.3"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -466,6 +466,24 @@ def focus_roblox():
     u.ShowWindow(hwnd, 9)  # SW_RESTORE
     u.SetForegroundWindow(hwnd)
     return True
+
+
+def wheel_over(x, y, ticks):
+    """Scroll the mouse wheel over (x, y): + up, - down. Uses Windows' own wheel events (Roblox can
+    ignore wheel input from some libraries) after a small hover wiggle so the list knows it's hovered."""
+    pdi.moveTo(int(x), int(y))
+    time.sleep(0.05)
+    pdi.moveRel(3, 0)
+    time.sleep(0.03)
+    pdi.moveRel(-3, 0)
+    time.sleep(0.05)
+    step = 1 if ticks > 0 else -1
+    for _ in range(abs(int(ticks))):
+        if sys.platform == "win32":
+            ctypes.windll.user32.mouse_event(0x0800, 0, 0, 120 * step, 0)  # MOUSEEVENTF_WHEEL
+        else:
+            mouse.Controller().scroll(0, step)
+        time.sleep(0.03)
 
 
 def roblox_click(x, y):
@@ -929,26 +947,31 @@ class Macro:
             return 0
         grid = [win[0], top, win[2], bottom - top]
         gx, gy = win[0] + win[2] // 2, top + (bottom - top) // 2
-        wheel = mouse.Controller()
 
         # scroll to the very top first
-        pdi.moveTo(gx, gy)
-        for _ in range(s.get("scroll_to_top_ticks", 25)):
-            wheel.scroll(0, 1)
-            time.sleep(0.01)
+        wheel_over(gx, gy, s.get("scroll_to_top_ticks", 25))
         if not self.wait(0.5):
             return 0
 
         # 5) page through the grid, clicking every tile whose name is on the sell list
-        wanted_set, picked, last_sig = set(wanted), [], None
-        for page in range(s.get("max_pages", 40)):
+        wanted_set, picked, last_sig, retried = set(wanted), [], None, False
+        for page in range(1, s.get("max_pages", 40) + 1):
             if not self.running.is_set():
                 return 0
             labels = grid_labels(Screen(grid, scale=2.0))
             sig = tuple(sorted(norm_name(t) for t, _ in labels))
             if sig == last_sig:
-                break  # scrolling didn't change anything: reached the bottom
+                if not retried:  # maybe the wheel didn't register - nudge once more before giving up
+                    retried = True
+                    wheel_over(gx, gy, -s.get("scroll_ticks", 2) - 1)
+                    if not self.wait(s.get("scroll_delay", 0.45) + 0.3):
+                        return 0
+                    continue
+                log(f"  page {page}: list didn't move when scrolled - reached the end")
+                break
+            retried = False
             last_sig = sig
+            new_picks = []
             for t, bx in sorted(labels, key=lambda tb: (round(tb[1][1] / 20), tb[1][0])):
                 h = min(bx[3] - bx[1], win[3] * 0.016)  # label height (capped against loose OCR boxes)
                 cx, cy = center(bx)[0], int(bx[3] + 2.0 * h)  # tile icon sits just under its name
@@ -956,17 +979,16 @@ class Macro:
                     continue  # icon not on screen yet; it will be after the next scroll
                 ore = self.matcher.best(t)
                 if ore not in wanted_set or ore in picked:
-                    ore = None
-                if not ore:
                     continue
                 roblox_click(cx, cy)
                 picked.append(ore)
+                new_picks.append(ore)
                 if not self.wait(s["click_delay"]):
                     return 0
+            log(f"  page {page}: read {len(labels)} labels, picked {', '.join(new_picks) or 'none'}")
             if set(picked) >= wanted_set:
                 break
-            pdi.moveTo(gx, gy)
-            wheel.scroll(0, -s.get("scroll_ticks", 2))
+            wheel_over(gx, gy, -s.get("scroll_ticks", 2))
             if not self.wait(s.get("scroll_delay", 0.45)):
                 return 0
 
@@ -1770,7 +1792,10 @@ class App:
         mk = self.cfg["hotkeys"]["mark"].upper()
         rows = [
             ("Test sell (dry run)", self.test_sell,
-             "Switches to Roblox, opens the inventory, picks your sell-list ores, then closes WITHOUT selling."),
+             "Switches to Roblox, opens the inventory, picks your sell-list ores, then clicks Clear and closes "
+             "WITHOUT selling."),
+            ("Sell now", lambda: self.test_sell(real=True),
+             "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
             ("Read screen text (debug)", self.debug_screen,
@@ -1794,7 +1819,7 @@ class App:
         UI_Q.put("reload")
         log("Ore popup region reset to the default bottom-left feed.")
 
-    def test_sell(self):
+    def test_sell(self, real=False):
         if self.running():
             log("Stop the macro first (F8).")
             return
@@ -1803,7 +1828,7 @@ class App:
             log("Your sell list is empty - tick rocks on the Rocks & Selling tab first.")
             return
         m = Macro(cfg, self.db, self.stats)
-        m.dry_run = True
+        m.dry_run = not real
         if not focus_roblox():
             log("Click into Roblox within 3 seconds...")
             time.sleep(3)
@@ -1814,7 +1839,7 @@ class App:
         finally:
             m.release_all()
             m.running.clear()
-        log("Dry run finished.")
+        log("Sell finished." if real else "Dry run finished (nothing was sold - use Sell now for a real sell).")
 
     def debug_screen(self):
         if not focus_roblox():
