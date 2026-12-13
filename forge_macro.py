@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.8.2"
+VERSION = "2.9.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -801,6 +801,83 @@ class Notifier:
 NOTIFY = Notifier()
 
 
+APP_RECT = {"r": None}  # Forgite's own window on screen [x0, y0, x1, y1], kept up to date by the GUI
+
+
+def in_rect(x, y, r):
+    return bool(r) and r[0] <= x <= r[2] and r[1] <= y <= r[3]
+
+
+def safe_point():
+    """A point on the Roblox window that Forgite's own window doesn't cover (clicks/drags go to the game)."""
+    x, y, w, h = roblox_rect()
+    for fx, fy in ((0.5, 0.55), (0.5, 0.75), (0.75, 0.55), (0.25, 0.55), (0.75, 0.8), (0.25, 0.8), (0.5, 0.35)):
+        px, py = int(x + w * fx), int(y + h * fy)
+        if not in_rect(px, py, APP_RECT["r"]):
+            return px, py
+    return int(x + w * 0.5), int(y + h * 0.55)
+
+
+def park_cursor():
+    pdi.moveTo(*safe_point())
+
+
+def find_healthbars(img, min_len_frac=0.022, exclude=None):  # noqa: C901
+    """Roblox-style health bars: a thin stripe of flat, even reddish fill (rows of near-identical
+    pixels) with darker rows directly above and below. Returns [(x0, y0, x1, y1)]."""
+    H, W = img.shape[:2]
+    f = img.astype(np.int16)
+    b, g, r = f[..., 0], f[..., 1], f[..., 2]
+    color = (r >= 95) & (r <= 230) & (g >= 30) & (g <= 110) & (b >= 30) & (b <= 110) & (r - g >= 50) & (np.abs(g - b) <= 14)
+    flat = np.zeros_like(color)
+    flat[:, :-1] = (np.abs(np.diff(f, axis=1)) <= 7).all(axis=2)
+    m = color & flat
+    if exclude:
+        for (ex0, ey0, ex1, ey1) in exclude:
+            m[max(0, ey0):max(0, ey1), max(0, ex0):max(0, ex1)] = False
+    min_len = max(18, int(W * min_len_frac))
+    runs = []  # (y, x0, x1)
+    for y in range(H):
+        row = m[y]
+        if row.sum() < min_len:
+            continue
+        d = np.diff(np.concatenate(([0], row.view(np.int8), [0])))
+        starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
+        for s, e in zip(starts, ends):
+            if e - s >= min_len:
+                runs.append((y, s, e))
+    bars = []
+    for y, s, e in runs:  # stack runs on consecutive rows with overlapping x into one bar
+        for bar in bars:
+            if y - bar[3] <= 1 and min(e, bar[2]) - max(s, bar[0]) >= 0.6 * min(e - s, bar[2] - bar[0]):
+                bar[0], bar[2], bar[3] = min(bar[0], s), max(bar[2], e), y
+                break
+        else:
+            bars.append([s, y, e, y])
+    out = []
+    for x0, y0, x1, y1 in bars:
+        thick, width = y1 - y0 + 1, x1 - x0
+        if thick < 2 or thick > 5 or width < thick * 10:
+            continue
+        # a name label sits just above every real bar: look for white text pixels there
+        tb = f[max(0, y0 - int(thick * 7 + 6)):max(0, y0 - 2), x0:x1].reshape(-1, 3)
+        if len(tb) == 0:
+            continue
+        white = (tb.min(axis=1) > 160) & ((tb.max(axis=1) - tb.min(axis=1)) < 70)
+        if white.mean() < 0.02:
+            continue
+        above = f[max(0, y0 - 2):y0, x0:x1].reshape(-1, 3)
+        below = f[y1 + 1:min(H, y1 + 3), x0:x1].reshape(-1, 3)
+        if len(above) == 0 or len(below) == 0:
+            continue
+        lum = lambda p: float(np.mean(p[:, 2] * 0.3 + p[:, 1] * 0.59 + p[:, 0] * 0.11))
+        fill = lum(f[y0:y1 + 1, x0:x1].reshape(-1, 3))
+        if lum(above) > fill - 8 or lum(below) > fill - 8:  # needs darker border rows around the fill
+            continue
+        out.append((int(x0), int(y0), int(x1), int(y1)))
+    return out
+
+
 # ================================================================ hunting (rocks that spawn in random spots)
 def real_drop(before, after):
     """True if HP went down by a believable amount. A huge jump (8,500 -> 500) is an OCR misread
@@ -828,6 +905,13 @@ class Hunter:
         self.dir_locked = False    # direction confirmed by a turn that worked
         self.wrong = self.still = self.good = self.still_spin = 0
         self.turns = 0             # turns spent on the current target
+        self.reach_h = float(self.h.get("reach_bar_width", 0.09))  # bar width (of window width) when in range
+        self.reach_max = float(self.h.get("reach_bar_width_max", 0.3))
+        self.hits = []             # bar sizes at which mining actually reached
+        self.walk_rate = None      # how fast 1/bar-width shrinks per second of walking (learned)
+        self.walk_ref = None
+        self.misses = 0
+        self.calibrated, self.cal_fail = False, 0
         self.spins = 0
         self.steps = 0                                       # approach steps on the current target
         self.last = None                                     # last target we were going for
@@ -836,17 +920,54 @@ class Hunter:
     def win(self):
         return roblox_rect()
 
-    def look(self):
-        """Target labels as dicts with x (offset from screen center, -0.5..0.5), y, h (fractions of window)."""
+    def look(self, need_hp=False):
+        """Targets on screen, found by their health bars (fast and robust against the red glow).
+        Dicts: x (offset from screen center, -0.5..0.5), y (fraction of height), h (bar width as a fraction
+        of window width - bigger = closer), hp (read from the label above the bar when need_hp).
+        Falls back to reading name/HP labels with OCR when no bars are found."""
         wx, wy, ww, wh = self.win()
+        region = frac_region(self.h["scan_region_frac"])
+        img = grab(region)
+        ex = []
+        if APP_RECT["r"]:
+            a = APP_RECT["r"]
+            ex.append((a[0] - region[0], a[1] - region[1], a[2] - region[0], a[3] - region[1]))
         out = []
+        for x0, y0, x1, y1 in find_healthbars(img, exclude=ex):
+            sx0, sx1, sy = x0 + region[0], x1 + region[0], (y0 + y1) / 2 + region[1]
+            t = dict(name=self.h["targets"][0], raw="", hp=None, x=((sx0 + sx1) / 2 - wx) / ww - 0.5,
+                     y=(sy - wy) / wh, h=(sx1 - sx0) / ww, bar=(sx0, y0 + region[1], sx1, y1 + region[1]))
+            out.append(t)
+        if out and (need_hp or self.h.get("require_name")):
+            for t in out:
+                self.read_label(t)
+            if self.h.get("require_name"):
+                out = [t for t in out if not t["raw"] or self.is_target(t["raw"])]
+        if out or not self.h.get("ocr_fallback", True):
+            return out
         for l in self.m.rocks.labels(self.h["scan_region_frac"], scale=2.0):
             if not self.is_target(l["raw"]) and not self.is_target(l["name"]):
                 continue
             b = l["box"]
             out.append(dict(l, x=((b[0] + b[2]) / 2 - wx) / ww - 0.5, y=((b[1] + b[3]) / 2 - wy) / wh,
-                            h=(b[3] - b[1]) / wh))
+                            h=(b[2] - b[0]) / ww * 0.8))
         return out
+
+    def read_label(self, t):
+        """OCR just the small strip above a bar: '<name> <hp> HP'."""
+        x0, y0, x1, y1 = t["bar"]
+        th = max(2, y1 - y0 + 1)
+        pad = int((x1 - x0) * 0.25)
+        region = [int(x0 - pad), int(y0 - th * 8 - 4), int(x1 - x0 + 2 * pad), int(th * 8 + 3)]
+        try:
+            words = Screen(region, scale=3.0).words()
+        except Exception:
+            return
+        text = " ".join(w for w, _ in sorted(words, key=lambda wb: wb[1][0]))
+        t["raw"] = text
+        m = re.search(r"([\dOoIl,\.]{2,})\s*HP", text, re.I)
+        if m:
+            t["hp"] = parse_hp(m.group(1))
 
     def find_anchor(self):
         wx, wy, ww, wh = self.win()
@@ -864,6 +985,7 @@ class Hunter:
         return ok
 
     def swing(self, secs):
+        park_cursor()
         pdi.mouseDown(); self.m.mouse_down = True
         ok = self.m.wait(secs)
         pdi.mouseUp(); self.m.mouse_down = False
@@ -901,6 +1023,7 @@ class Hunter:
         which is what Roblox's camera reads). Keys: hold the arrow key for `units` seconds."""
         if self.method == "mouse":
             px, step = int(round(units)), 12
+            park_cursor()
             if sys.platform == "win32":
                 u = ctypes.windll.user32
                 u.mouse_event(0x0008, 0, 0, 0, 0)  # right button down
@@ -916,11 +1039,29 @@ class Hunter:
             return self.m.wait(0.05)
         return self.hold(self.h["turn_right"] if units > 0 else self.h["turn_left"], abs(units))
 
-    def turn(self, x):
-        """Turn so the tracked target (now at screen offset x) moves to the center. Calibrates the amount
-        per turn, learns the direction (only after two consistent readings), and switches between mouse
-        and arrow-key turning if the camera doesn't move at all. Returns the target's new offset."""
-        ref = self.last or {"h": 0, "y": 0.3}
+    @staticmethod
+    def est_shift(before, after, expect):
+        """How far everything moved sideways between two looks. A camera turn shifts every bar by about the
+        same amount, so the shift that lines up the most before/after pairs wins (ties: closest to the
+        expected size). Works even when all crystals look alike."""
+        same = lambda a, b: abs(b["h"] - a["h"]) <= 0.35 * max(a["h"], 1e-3)
+        best = None
+        for a in before:
+            for b in after:
+                if not same(a, b):
+                    continue
+                d = b["x"] - a["x"]
+                votes = sum(1 for a2 in before
+                            if any(same(a2, b2) and abs((b2["x"] - a2["x"]) - d) < 0.03 for b2 in after))
+                key = (votes, -abs(abs(d) - abs(expect)))
+                if best is None or key > best[0]:
+                    best = (key, d)
+        return None if best is None else best[1]
+
+    def turn(self, x, before=None):
+        """Turn so the target (now at screen offset x) moves to the center. Calibrates the amount per turn,
+        learns the direction (only after two consistent readings), and switches between mouse and
+        arrow-key turning if the camera doesn't move at all. Returns the target's new offset."""
         gain = self.gains[self.method]
         lo, hi = (3, 500) if self.method == "mouse" else (0.03, 0.6)
         amount = min(hi, max(lo, gain * abs(x)))
@@ -928,12 +1069,15 @@ class Hunter:
         if not self.rotate(sign * amount):
             return None
         self.m.wait(0.2)
-        labs = self.look()
-        if not labs:
+        after = self.look()
+        if not after:
             return None
-        # same rock = same label size and height (turning doesn't change distance)
-        cur = min(labs, key=lambda l: abs(l["h"] - ref["h"]) / max(ref["h"], 1e-3) + 3 * abs(l["y"] - ref["y"]))
-        new, moved = cur["x"], cur["x"] - x
+        if not before:
+            before = [dict(self.last, x=x)] if self.last else []
+        moved = self.est_shift(before, after, x) if before else None
+        if moved is None:
+            return None
+        new = x + moved
         if abs(moved) < max(0.01, 0.25 * abs(x)):  # (almost) no movement: maybe this turning method does nothing
             self.still += 1
             if self.still >= 3:
@@ -941,6 +1085,7 @@ class Hunter:
                 log(f"  hunt: camera didn't move with {self.method} turning - switching to {other}")
                 self.method, self.still = other, 0
                 self.flip, self.dir_locked, self.wrong, self.good = False, False, 0, 0  # learn direction afresh
+                self.calibrated = False
             return new
         self.still = 0
         if moved * x > 0:  # moved away from center: we're turning the wrong way
@@ -954,9 +1099,11 @@ class Hunter:
         self.good += 1
         if self.good >= 2:
             self.dir_locked = True
-        ratio = max(0.4, min(2.5, abs(x) / abs(moved)))
-        self.gains[self.method] = max(lo, min(hi * 4, gain * (0.5 + 0.5 * ratio)))
-        self.last = dict(cur)
+        ratio = max(0.5, min(1.5, abs(x) / abs(moved)))
+        glo, ghi = self.gain_limits()
+        self.gains[self.method] = max(glo, min(ghi, gain * (0.5 + 0.5 * ratio)))
+        if self.last:
+            self.last = dict(self.last, x=new)
         return new
 
     # ---- one decision; returns False when the macro should stop
@@ -967,46 +1114,128 @@ class Hunter:
         if not labs:
             return self.search()
         self.spins = 0
+        if not self.calibrated:
+            return self.calibrate(labs)
         t = self.pick(labs)
-        if self.last is None or abs(t["h"] - self.last["h"]) > 0.4 * max(self.last["h"], 1e-3):
+        if self.last is None or abs(t["h"] - self.last["h"]) > 0.6 * max(self.last["h"], 1e-3):
             self.steps = self.turns = 0
+            self.walk_ref = None
+        else:
+            self.learn_walk(t)
         self.last = t
         self.m.stats.see_rock(t["name"], t["hp"])
         if abs(t["x"]) > self.h["center_tolerance"]:
             self.turns += 1
             if self.turns <= 10:
-                self.turn(t["x"])
+                self.turn(t["x"], labs)
                 return True
             if abs(t["x"]) > 0.15:  # can't line it up - try a different one
                 log(f"  hunt: couldn't line up this {t['name']} after 10 turns - trying another")
                 self.last, self.turns = None, 0
                 return self.rotate((1 if not self.flip else -1) * (60 if self.method == "mouse" else 0.2))
             # roughly ahead: walk anyway
-        if t["h"] >= self.h["probe_min_h"] and self.probe(t):
-            return self.mine(t)
+        if t["h"] >= self.reach_h * 0.8:
+            if self.probe(t):
+                # learn the bar size at which mining reaches: a bit under the typical size of recent hits
+                self.hits = (self.hits + [t["h"]])[-8:]
+                self.misses = 0
+                # lower quarter of recent hits: lets the size learn downward too (we try at 80% of it)
+                self.reach_h = min(self.reach_max, sorted(self.hits)[len(self.hits) // 4])
+                return self.mine(t)
+            self.misses += 1
+            if self.misses >= 2:  # two misses in a row (one can just be slightly off-aim): it's further than that
+                self.misses = 0
+                if not self.hits:
+                    self.reach_h = min(self.reach_max, max(self.reach_h, t["h"] * 1.08))
+                else:
+                    med = sorted(self.hits)[len(self.hits) // 2]
+                    self.reach_h = min(self.reach_max, 1.2 * med, self.reach_h * 1.03)
         return self.approach(t)
+
+    def calibrate(self, before):
+        """Two small, deliberate turns, measuring how far all the bars shift each time. If both agree, that
+        gives the turn strength and direction for this camera/sensitivity before any real turning (small
+        turns can't overshoot; two readings guard against a bar sliding out of view mid-measurement)."""
+        amt = 30 if self.method == "mouse" else 0.08
+        shifts = []
+        for _ in range(2):
+            if not self.rotate(amt):
+                return False
+            self.m.wait(0.2)
+            after = self.look()
+            shift = self.est_shift(before, after, 0) if (before and after) else None
+            if shift is not None and abs(shift) >= 0.004:
+                shifts.append(shift)
+            before = after
+        ok = (len(shifts) == 2 and (shifts[0] > 0) == (shifts[1] > 0)
+              and 0.6 <= abs(shifts[0]) / abs(shifts[1]) <= 1.6)
+        if not ok:
+            self.cal_fail += 1
+            if self.cal_fail >= 3 and not shifts:
+                other = "keys" if self.method == "mouse" else "mouse"
+                log(f"  hunt: calibration turns didn't move the view with {self.method} - trying {other}")
+                self.method, self.cal_fail = other, 0
+            elif self.cal_fail >= 6:  # can't get two matching readings: carry on and learn while turning
+                self.calibrated, self.cal_fail = True, 0
+                log("  hunt: couldn't calibrate cleanly - learning while turning")
+            return True
+        mean = (abs(shifts[0]) + abs(shifts[1])) / 2
+        lo, hi = self.gain_limits()
+        self.gains[self.method] = max(lo, min(hi, amt / mean))
+        self.flip = shifts[0] > 0      # turning "right" should move things left on screen
+        self.dir_locked, self.calibrated, self.cal_fail = True, True, 0
+        log(f"  hunt: calibrated {self.method} turning ({self.gains[self.method]:.0f}"
+            f"{' px' if self.method == 'mouse' else ' s'} per screen width{', reversed' if self.flip else ''})")
+        return True
+
+    def gain_limits(self):
+        """Believable turn strengths: pixels (mouse) or seconds (arrow keys) per screen width."""
+        return (25, 1500) if self.method == "mouse" else (0.08, 3.0)
 
     def probe(self, t):
         """Swing briefly: if an ore drops or the target's HP goes down, we're in range."""
+        if t.get("bar") is not None and t["hp"] is None:
+            self.read_label(t)
         before = self.ore_time()
         if not self.swing(self.h["probe_seconds"]):
             return False
         if self.ore_time() > before:
             return True
-        labs = self.look()
+        labs = self.look(need_hp=True)
         now = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
         return bool(now and real_drop(t["hp"], now["hp"]))
 
     def approach(self, t):
+        """Walk toward the target, planning the step from the distance left. Distance goes roughly with
+        1 / bar width; the walking rate (change of 1/width per second) is learned from earlier steps, and
+        each step covers at most ~60% of what's left, so it closes in without walking past."""
         self.steps += 1
         if self.steps > self.h["max_steps_per_target"]:
             log(f"  hunt: can't reach this {t['name']} - jumping/strafing and trying another")
             self.unstick()
-            self.steps, self.last = 0, None
+            self.steps, self.last, self.walk_ref = 0, None, None
             return True
-        far = max(0.0, min(1.0, (self.h["probe_min_h"] * 1.4 - t["h"]) / (self.h["probe_min_h"] * 1.4)))
-        secs = self.h["walk_min"] + (self.h["walk_max"] - self.h["walk_min"]) * far
+        gap = 1 / max(t["h"], 1e-3) - 1 / max(self.reach_h, 1e-3)
+        if gap <= 0:
+            secs = self.h["walk_min"]
+        elif self.walk_rate:
+            secs = 0.6 * gap / self.walk_rate
+        else:
+            secs = self.h.get("walk_first", 0.35)   # don't know the speed yet: a short, safe step
+        secs = max(self.h["walk_min"], min(self.h["walk_max"], secs))
+        self.walk_ref = (t["h"], secs)
         return self.hold(self.h["walk_key"], secs)
+
+    def learn_walk(self, t):
+        """Update the walking rate from the last step, if we're still looking at the same target."""
+        if not self.walk_ref:
+            return
+        h0, secs = self.walk_ref
+        self.walk_ref = None
+        d = 1 / max(h0, 1e-3) - 1 / max(t["h"], 1e-3)
+        if d > 0 and secs > 0:
+            rate = d / secs
+            self.walk_rate = rate if not self.walk_rate else 0.6 * self.walk_rate + 0.4 * rate
 
     def unstick(self):
         side = random.choice(("a", "d"))
@@ -1021,7 +1250,7 @@ class Hunter:
         while self.m.running.is_set():
             if not self.swing(self.cfg["mining"]["hold_seconds"]):
                 return False
-            labs = self.look()
+            labs = self.look(need_hp=True)
             cur = min(labs, key=lambda l: abs(l["x"] - t["x"]), default=None) if labs else None
             if cur is None or abs(cur["x"] - t["x"]) > 0.2:
                 log(f"  hunt: {t['name']} done")
@@ -1035,16 +1264,18 @@ class Hunter:
             t = cur
             self.m.stats.see_rock(cur["name"], cur["hp"])
             if abs(cur["x"]) > self.h["center_tolerance"] * 2.5:
-                self.turn(cur["x"])
+                self.turn(cur["x"], labs)
         return False
 
     def search(self):
-        self.last = None
+        self.last, self.walk_ref = None, None
         self.spins += 1
         if self.spins <= self.h["spins_before_anchor"]:
             before = self.view_sig()
-            ok = self.rotate((1 if not self.flip else -1) *
-                             (self.h.get("spin_pixels", 140) if self.method == "mouse" else self.h["spin_seconds"]))
+            # spin about 60% of the view each time, using the calibrated turn amount
+            g = self.gains[self.method]
+            amt = min(500, max(15, g * 0.6)) if self.method == "mouse" else min(0.6, max(0.08, g * 0.6))
+            ok = self.rotate((1 if not self.flip else -1) * amt)
             if self.view_changed(before, self.view_sig()):
                 self.still_spin = 0
             else:
@@ -1054,6 +1285,7 @@ class Hunter:
                     log(f"  hunt: the view didn't change when spinning with {self.method} - switching to {other}")
                     self.method, self.still_spin = other, 0
                     self.flip, self.dir_locked, self.wrong, self.good = False, False, 0, 0
+                    self.calibrated = False
             return ok
         self.spins = 0
         a = self.find_anchor()
@@ -1514,6 +1746,7 @@ class Macro:
                 if not hunter.step():
                     break
             else:
+                park_cursor()
                 pdi.mouseDown(); self.mouse_down = True
                 ok = self.wait(m["hold_seconds"])
                 pdi.mouseUp(); self.mouse_down = False
@@ -2343,15 +2576,24 @@ class App:
         time.sleep(0.5)
         m = Macro(cfg, self.db, self.stats)
         h = Hunter(m)
-        labs = h.look()
-        log(f"Hunt targets in view ({', '.join(cfg['hunt']['targets'])}): {len(labs)}")
+        labs = h.look(need_hp=True)
+        log(f"Hunt targets in view (health bars): {len(labs)}")
+        pick = h.pick(labs) if labs else None
         for l in sorted(labs, key=lambda l: -l["h"]):
             side = "center" if abs(l["x"]) < cfg["hunt"]["center_tolerance"] else ("right" if l["x"] > 0 else "left")
-            log(f"   {l['name']}  {l['hp'] or '?'} HP  - {side} ({l['x']:+.2f}), label size {l['h'] * 100:.1f}%"
-                + ("  <- would go for this one" if l is h.pick(labs) else ""))
+            log(f"   bar {l['h'] * 100:.1f}% wide, {side} ({l['x']:+.2f})  label: {l['raw'] or '(unread)'}"
+                + ("  <- would go for this one" if l is pick else ""))
         a = h.find_anchor()
         log(f"Anchor '{cfg['hunt']['anchor']}': " + (f"in view ({a['x']:+.2f})" if a else "not in view"))
-        cv2.imwrite(str(LOG_DIR / "debug_hunt.png"), grab(frac_region(cfg["hunt"]["scan_region_frac"])))
+        region = frac_region(cfg["hunt"]["scan_region_frac"])
+        vis = grab(region)
+        for l in labs:
+            if l.get("bar"):
+                x0, y0, x1, y1 = l["bar"]
+                cv2.rectangle(vis, (int(x0 - region[0] - 3), int(y0 - region[1] - 4)),
+                              (int(x1 - region[0] + 3), int(y1 - region[1] + 4)), (0, 255, 0), 2)
+        cv2.imwrite(str(LOG_DIR / "debug_hunt.png"), vis)
+        log("Saved logs/debug_hunt.png with detected health bars boxed in green.")
 
     def test_webhook(self):
         cfg = load_config()
@@ -2586,7 +2828,7 @@ class App:
         section("Mining", f"{cfg.get('biome', '')}: " + (", ".join(cfg["rocks_selected"]) or "(no veins)"))
         if cfg["mining"].get("mode") == "hunt":
             section("Hunt mode", f"Finds, walks to and mines: {', '.join(cfg['hunt']['targets'])}. "
-                    f"Turns the camera by right-click dragging (or the arrow keys) and walks with "
+                    f"Finds them by their health bars, turns the camera by right-click dragging (or the arrow keys) and walks with "
                     f"'{cfg['hunt']['walk_key'].upper()}'. "
                     f"Falls back to the {cfg['hunt']['anchor']} when nothing's in view.")
         when = f"every {cfg['sell']['every_minutes']:g} min" + (" + when the stash is full"
@@ -2652,6 +2894,12 @@ class App:
         self.root.after(400, self.macro.start)
 
     def poll(self):
+        try:
+            r = self.root
+            APP_RECT["r"] = [r.winfo_rootx(), r.winfo_rooty(), r.winfo_rootx() + r.winfo_width(),
+                             r.winfo_rooty() + r.winfo_height()]
+        except tk.TclError:
+            pass
         while not UI_Q.empty():
             ev = UI_Q.get()
             if isinstance(ev, tuple):
