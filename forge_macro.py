@@ -32,7 +32,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 DEFAULT_REPO = "MeriuEquinox/forge-macro"
 
 # ================================================================ setup
@@ -1135,6 +1135,34 @@ def merge_defaults(user, defaults):
     return user
 
 
+def swap_exe_and_restart(new):
+    """Replace the running exe with *new* once it's unlocked, then start it (runs a hidden .bat)."""
+    exe = Path(sys.executable)
+    bat = exe.with_name("_update.bat")
+    bat.write_text(
+        "@echo off\r\n"
+        "set tries=0\r\n"
+        ":retry\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        f"move /Y \"{new}\" \"{exe}\" >nul 2>&1 && goto ok\r\n"
+        "set /a tries+=1\r\n"
+        "if %tries% lss 60 goto retry\r\n"
+        "goto end\r\n"
+        ":ok\r\n"
+        f"start \"\" \"{exe}\"\r\n"
+        ":end\r\n"
+        "(goto) 2>nul & del \"%~f0\"\r\n")
+    subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000, cwd=str(exe.parent))
+
+
+def pending_exe_update():
+    """A ForgeMacro.new.exe left by an interrupted update, or None."""
+    if not getattr(sys, "frozen", False):
+        return None
+    new = Path(sys.executable).with_name(Path(sys.executable).stem + ".new.exe")
+    return new if new.exists() and new.stat().st_size > 10_000_000 else None
+
+
 def apply_update(info):
     """Downloads and installs the release. Returns a callable that restarts the app."""
     assets = info["assets"]
@@ -1155,15 +1183,7 @@ def apply_update(info):
         exe = Path(sys.executable)
         new = exe.with_name(exe.stem + ".new.exe")
         new.write_bytes(http_get(assets["ForgeMacro.exe"], binary=True, timeout=120))
-        bat = exe.with_name("_update.bat")
-        bat.write_text(
-            "@echo off\r\n"
-            f":wait\r\ntasklist /FI \"PID eq {os.getpid()}\" | find \"{os.getpid()}\" >nul && "
-            "(timeout /t 1 /nobreak >nul & goto wait)\r\n"
-            f"move /Y \"{new}\" \"{exe}\" >nul\r\n"
-            f"start \"\" \"{exe}\"\r\n"
-            "del \"%~f0\"\r\n")
-        return lambda: subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000)
+        return lambda: swap_exe_and_restart(new)
 
     for fname in UPDATE_FILES:
         if fname in names and fname != "rocks.json":
@@ -1212,7 +1232,11 @@ class App:
         self.build_setup_tab()
         self.build_log_tab()
         self.build_update_tab()
-        if self.cfg.setdefault("update", {}).get("check_on_startup", True):
+        pending = pending_exe_update()
+        if pending and messagebox.askyesno(
+                "Finish update", "A downloaded update wasn't installed last time.\nInstall it now and restart?"):
+            self.root.after(200, lambda: (self.quit(), swap_exe_and_restart(pending)))
+        elif self.cfg.setdefault("update", {}).get("check_on_startup", True):
             self.check_updates(silent=True)
 
         self.status = tk.StringVar()
