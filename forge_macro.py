@@ -6,6 +6,7 @@ The Forge (Roblox) Macro - v2
   * Auto mine, timed auto sell (only ores from the selected rocks), ore pickup detection + logging
 """
 import ctypes
+import ctypes.wintypes
 import csv
 import datetime as dt
 import difflib
@@ -33,7 +34,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.10.1"
+VERSION = "2.10.2"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -878,13 +879,51 @@ def find_healthbars(img, min_len_frac=0.022, exclude=None):  # noqa: C901
     return out
 
 
+def shiftlock_on():
+    """Shift Lock pins the mouse cursor to the middle of the game. Nudge the cursor away from the
+    middle; if Roblox snaps it straight back, Shift Lock (or first person) is on."""
+    if sys.platform != "win32":
+        return False
+    u = ctypes.windll.user32
+    x0, y0, x1, y1 = roblox_rect()
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    snapped = 0
+    for dx, dy in ((0.18, 0.22), (-0.2, 0.18)):
+        u.SetCursorPos(int(cx + dx * (x1 - x0)), int(cy + dy * (y1 - y0)))
+        time.sleep(0.12)
+        pt = ctypes.wintypes.POINT()
+        u.GetCursorPos(ctypes.byref(pt))
+        if abs(pt.x - cx) <= 40 and abs(pt.y - cy) <= 40:
+            snapped += 1
+    return snapped == 2
+
+
+def ensure_shiftlock(keys, wait=time.sleep):
+    """Make sure Shift Lock is on, pressing the Shift Lock key(s) if it isn't. Returns the key that
+    worked ('' if it was already on) or None if Shift Lock couldn't be turned on."""
+    if shiftlock_on():
+        return ""
+    for k in keys:
+        if not k:
+            continue
+        pdi.press(k)
+        wait(0.35)
+        if shiftlock_on():
+            log(f"  Shift Lock turned on with '{k}'.")
+            return k
+        pdi.press(k)  # that key didn't do it - undo whatever it toggled
+        wait(0.2)
+    return None
+
+
 def turn_view(px, method="shiftlock", chunk=40):
     """Turn the camera fast with raw mouse movement (what Roblox reads for camera/Shift Lock).
     shiftlock: plain movement (with Shift Lock on, the character turns with the camera).
     rightdrag: hold the right button while moving (turns the camera only)."""
     if sys.platform != "win32" or not px:
         return
-    park_cursor()
+    if method == "rightdrag":
+        park_cursor()
     u = ctypes.windll.user32
     if method == "rightdrag":
         u.mouse_event(0x0008, 0, 0, 0, 0)
@@ -1659,10 +1698,16 @@ class Macro:
         self.detector.paused.set()
         self.rocks.paused.set()
         alt = self.cfg.get("alternate", {})
-        sl_key = alt.get("shiftlock_key", "") if self.cfg["mining"].get("mode") == "alternate" else ""
-        if sl_key:
-            pdi.press(sl_key)  # Shift Lock off so the mouse can click the inventory
-            self.wait(0.3)
+        sl_key = ""
+        if self.cfg["mining"].get("mode") == "alternate" and shiftlock_on():
+            for k in [alt.get("shiftlock_key", "")] if alt.get("shiftlock_key") else ["shift", "ctrl"]:
+                pdi.press(k)  # Shift Lock off so the mouse can click the inventory
+                self.wait(0.35)
+                if not shiftlock_on():
+                    sl_key = k
+                    break
+                pdi.press(k)
+                self.wait(0.2)
         try:
             return self._sell()
         except Exception as e:
@@ -1674,8 +1719,9 @@ class Macro:
             return 0
         finally:
             if sl_key:
-                pdi.press(sl_key)  # Shift Lock back on
-                self.wait(0.2)
+                self.wait(0.3)
+                if ensure_shiftlock([sl_key], lambda t: self.wait(t)) is None:
+                    log("  Couldn't turn Shift Lock back on after selling.")
             self.detector.paused.clear()
             if self.cfg["mining"].get("mode", "stand") != "hunt":
                 self.rocks.paused.clear()
@@ -1854,12 +1900,32 @@ class Macro:
         hunting = m.get("mode", "stand") == "hunt"
         alternating = m.get("mode", "stand") == "alternate"
         alt = self.cfg.get("alternate", {})
-        last_flip, flip_dir = time.monotonic(), 1
+        flip_dir, swings = 1, 0
+        sl_keys = [k for k in [alt.get("shiftlock_key", "")] if k] or ["shift", "ctrl"]
         if alternating:
-            log(f"Alternate mode: turning 180\u00b0 every {alt.get('every_seconds', 10):g}s "
-                f"({alt.get('turn_px', 0):g} px, {alt.get('method', 'shiftlock')}).")
+            every = max(1, int(alt.get("every_swings", 1)))
+            if alt.get("method", "shiftlock") == "shiftlock":
+                k = ensure_shiftlock(sl_keys, lambda t: self.wait(t))
+                if k is None:
+                    self.fail("Alternate mode needs Shift Lock, and it couldn't be turned on. Turn it on in Roblox "
+                              "(Esc > Settings > Shift Lock Switch) or set 'Shift Lock key' in Settings > Mining.")
+                    return
+                if k:
+                    sl_keys = [k]
+                    alt["shiftlock_key"] = k
+                log("  Shift Lock is on.")
             if not alt.get("turn_px"):
-                log("  No 180\u00b0 turn size set - run Tools > Calibrate 180\u00b0 turn first. Mining without turning.")
+                log("  No 180\u00b0 turn size yet - calibrating now (don't touch the mouse)...")
+                half = calibrate_half_turn(alt.get("method", "shiftlock"), wait=lambda t: self.wait(t))
+                if not half:
+                    self.fail("Couldn't measure the 180\u00b0 turn. Make sure Shift Lock is on and try "
+                              "Tools > Calibrate 180\u00b0 turn somewhere with a less busy view.")
+                    return
+                alt["turn_px"] = round(half)
+                c = load_config(); c.setdefault("alternate", {})["turn_px"] = round(half); save_config(c)
+                log(f"  180\u00b0 turn = {round(half)} px (saved).")
+            log(f"Alternate mode: turning 180\u00b0 after every {every if every > 1 else ''}"
+                f"{' swings' if every > 1 else 'swing'} ({alt['turn_px']:g} px, {alt.get('method', 'shiftlock')}).")
         hunter = Hunter(self) if hunting else None
         if hunting:
             self.rocks.paused.set()  # the hunter reads rock labels itself
@@ -1870,18 +1936,25 @@ class Macro:
                 if not hunter.step():
                     break
             else:
-                if alternating and alt.get("turn_px") and time.monotonic() - last_flip >= alt.get("every_seconds", 10):
-                    self.release_all()
-                    turn_view(flip_dir * alt["turn_px"], alt.get("method", "shiftlock"))
-                    flip_dir, last_flip = -flip_dir, time.monotonic()   # alternate direction so it never drifts
-                    if not self.wait(0.1):
-                        break
-                park_cursor()
+                if not alternating:
+                    park_cursor()
                 pdi.mouseDown(); self.mouse_down = True
                 ok = self.wait(m["hold_seconds"])
                 pdi.mouseUp(); self.mouse_down = False
                 if not ok or not self.wait(m["release_seconds"]):
                     break
+                swings += 1
+                if alternating and swings % every == 0:
+                    if alt.get("method", "shiftlock") == "shiftlock" and not shiftlock_on():
+                        log("  Shift Lock went off - turning it back on before turning.")
+                        if ensure_shiftlock(sl_keys, lambda t: self.wait(t)) is None:
+                            self.fail("Shift Lock is off and couldn't be turned back on - stopping so the turns "
+                                      "don't go wrong. Turn it on and press F1 again.")
+                            break
+                    turn_view(flip_dir * alt["turn_px"], alt.get("method", "shiftlock"))
+                    flip_dir = -flip_dir   # right, then left: never drifts away from the start direction
+                    if not self.wait(0.08):
+                        break
             now = time.monotonic()
 
             # --- selling: on the timer, or right away when the stash fills up
@@ -2320,7 +2393,8 @@ class App:
             upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
             save_config(self.cfg)
         self.cfg["mining"].setdefault("mode", "stand")
-        self.cfg.setdefault("alternate", {"every_seconds": 10, "turn_px": 0, "method": "shiftlock", "shiftlock_key": ""})
+        self.cfg.setdefault("alternate", {"turn_px": 0, "method": "shiftlock", "shiftlock_key": ""})
+        self.cfg["alternate"].setdefault("every_swings", 1)
         self.cfg.setdefault("hunt", {"targets": ["Corruption Crystal"], "anchor": "Dragon Head Pickaxe",
                                      "turn_left": "left", "turn_right": "right", "walk_key": "w", "turn_gain": 0.8,
                                      "center_tolerance": 0.06, "scan_region_frac": [0.0, 0.04, 1.0, 0.8],
@@ -2583,7 +2657,7 @@ class App:
             ("Pickaxe key", ("mining", "equip_key"), str),
             ("Swing hold (s)", ("mining", "hold_seconds"), float),
             ("Swing release (s)", ("mining", "release_seconds"), float),
-            ("Alternate: turn every (s)", ("alternate", "every_seconds"), float),
+            ("Alternate: turn every N swings", ("alternate", "every_swings"), int),
             ("Alternate: 180\u00b0 turn (px)", ("alternate", "turn_px"), float),
             ("Alternate: turn with", ("alternate", "method"), ("shiftlock", "rightdrag")),
             ("Shift Lock key (for selling)", ("alternate", "shiftlock_key"), str),
@@ -2713,6 +2787,14 @@ class App:
             log("Click into Roblox within 3 seconds...")
             time.sleep(3)
         time.sleep(0.8)
+        if method == "shiftlock":
+            k = ensure_shiftlock([cfg["alternate"].get("shiftlock_key")] if cfg["alternate"].get("shiftlock_key") else ["shift", "ctrl"])
+            if k is None:
+                log("Shift Lock is off and couldn't be turned on - turn it on in Roblox (Esc > Settings > "
+                    "Shift Lock Switch) or set 'Shift Lock key' in Settings > Mining, then try again.")
+                return
+            if k:
+                cfg["alternate"]["shiftlock_key"] = k
         log(f"Calibrating the 180\u00b0 turn ({method}) - don't touch the mouse; it spins once...")
         half = calibrate_half_turn(method)
         if not half:
@@ -2735,6 +2817,10 @@ class App:
             log("Click into Roblox within 3 seconds...")
             time.sleep(3)
         time.sleep(0.5)
+        if a.get("method", "shiftlock") == "shiftlock" and ensure_shiftlock(
+                [a.get("shiftlock_key")] if a.get("shiftlock_key") else ["shift", "ctrl"]) is None:
+            log("Shift Lock is off and couldn't be turned on - turn it on in Roblox first.")
+            return
         turn_view(a["turn_px"], a.get("method", "shiftlock"))
         log(f"Turned {a['turn_px']} px - you should now face the opposite way.")
 
@@ -3017,9 +3103,9 @@ class App:
             movement = "hunts targets (see above)"
         elif m.get("mode") == "alternate":
             a = cfg.get("alternate", {})
-            movement = (f"turns 180\u00b0 every {a.get('every_seconds', 10):g}s ({a.get('turn_px', 0):g} px, "
-                        f"{a.get('method', 'shiftlock')})" if a.get("turn_px") else
-                        "ALTERNATE: no 180\u00b0 turn size yet - run Tools > Calibrate 180\u00b0 turn")
+            movement = (f"turns 180\u00b0 after every {a.get('every_swings', 1)} swing(s) in Shift Lock "
+                        f"({a.get('turn_px', 0):g} px)" if a.get("turn_px") else
+                        "turns 180\u00b0 after every swing (measures the turn first - keep the mouse still)")
         elif m.get("move_enabled"):
             movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
                         f"no ore {m['no_ore_timeout_seconds']:g}s")

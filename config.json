@@ -141,7 +141,7 @@
     "walk_step": 0.3
   },
   "alternate": {
-    "every_seconds": 10,
+    "every_swings": 1,
     "turn_px": 0,
     "method": "shiftlock",
     "shiftlock_key": ""

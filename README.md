@@ -41,7 +41,7 @@ Note: using macros in Roblox can break the game's or Roblox's rules. Use it at y
 
 ## Alternate 180° mode
 Mines in front, turns around fast, mines behind, turns back, over and over.
-1. In Roblox, turn **Shift Lock** on (so the character turns with the camera).
+1. Forgite checks Shift Lock is on before turning (it tries Shift, then Ctrl, or your own key from Settings).
 2. Mining tab → Mode: **Alternate 180°**.
-3. Tools → **Calibrate 180° turn** (don't touch the mouse; it spins once and saves the turn size). Check with **Test 180° turn**.
+3. Press F1. The first time, it measures the 180° turn by itself (keep the mouse still). After that it turns after every swing.
 4. Settings → Mining: how often to turn, the turn size, `shiftlock` or `rightdrag`, and optionally your Shift Lock key so it's toggled off while selling.
