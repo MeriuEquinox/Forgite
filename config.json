@@ -38,7 +38,7 @@
       0.65
     ],
     "move_enabled": false,
-    "mode": "stand"
+    "mode": "alternate"
   },
   "sell": {
     "enabled": true,
@@ -139,5 +139,16 @@
     "turn_gain_mouse": 300,
     "spin_pixels": 140,
     "walk_step": 0.3
-  }
+  },
+  "alternate": {
+    "every_seconds": 10,
+    "turn_px": 0,
+    "method": "shiftlock",
+    "shiftlock_key": ""
+  },
+  "migrated_230": true,
+  "migrated_270": true,
+  "migrated_262": true,
+  "migrated_241": true,
+  "biome": "Stonewake's Cross"
 }

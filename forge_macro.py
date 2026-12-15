@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.9.1"
+VERSION = "2.10.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -878,6 +878,84 @@ def find_healthbars(img, min_len_frac=0.022, exclude=None):  # noqa: C901
     return out
 
 
+def turn_view(px, method="shiftlock", chunk=40):
+    """Turn the camera fast with raw mouse movement (what Roblox reads for camera/Shift Lock).
+    shiftlock: plain movement (with Shift Lock on, the character turns with the camera).
+    rightdrag: hold the right button while moving (turns the camera only)."""
+    if sys.platform != "win32" or not px:
+        return
+    park_cursor()
+    u = ctypes.windll.user32
+    if method == "rightdrag":
+        u.mouse_event(0x0008, 0, 0, 0, 0)
+        time.sleep(0.03)
+    left = int(round(px))
+    while left:
+        d = max(-chunk, min(chunk, left))
+        u.mouse_event(0x0001, d, 0, 0, 0)
+        left -= d
+        time.sleep(0.004)
+    if method == "rightdrag":
+        time.sleep(0.03)
+        u.mouse_event(0x0010, 0, 0, 0, 0)
+
+
+def view_thumb(size=(96, 54)):
+    """Small grayscale picture of the game view (Forgite's own window blanked) for comparing views.
+    Tiny sizes are very blurry on purpose: a blurry view changes slowly as the camera turns."""
+    r = roblox_rect()
+    img = grab(r)
+    a = APP_RECT["r"]
+    if a:
+        img[max(0, a[1] - r[1]):max(0, a[3] - r[1]), max(0, a[0] - r[0]):max(0, a[2] - r[0])] = 0
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(g, size, interpolation=cv2.INTER_AREA)
+    if size[0] <= 24:
+        small = cv2.GaussianBlur(small, (0, 0), 1.2)
+    return small.astype(np.int16)
+
+
+def calibrate_half_turn(method="shiftlock", step=25, max_px=14000, wait=None):
+    """Measure pixels per 180 degrees: turn until the view matches where it started again (one full turn).
+    Coarse pass: normal steps, comparing very blurry thumbnails (the 'back to start' dip is wide, so a
+    step can't jump over it). Fine pass: sweep 4 px at a time around that spot with sharp thumbnails.
+    Leaves the camera facing where it started. Returns None if no full turn was recognised."""
+    wait = wait or (lambda s: time.sleep(s))
+    diff = lambda x, y: float(np.mean(np.abs(x - y)))
+    start_c, start_f = view_thumb((16, 9)), view_thumb()
+    trail, pos, found = [], 0, None
+    while pos < max_px:
+        turn_view(step, method)
+        pos += step
+        wait(0.05)
+        trail.append((pos, diff(view_thumb((16, 9)), start_c)))
+        if pos < 400 or len(trail) < 8:
+            continue
+        diffs = [d for _, d in trail]
+        typical = sorted(diffs)[len(diffs) // 2]
+        cand = [i for i in range(len(trail)) if trail[i][0] >= 300]
+        best_i = min(cand, key=lambda i: trail[i][1])
+        if trail[best_i][1] < 0.55 * typical and len(trail) - 1 - best_i >= 3 and diffs[-1] > trail[best_i][1] * 1.3:
+            found = trail[best_i][0]
+            break
+    if found is None:
+        turn_view(-pos, method)
+        return None
+    # fine pass around the coarse spot
+    lo_px = found - 2 * step
+    turn_view(lo_px - pos, method)
+    pos = lo_px
+    fine = []
+    while pos <= found + 2 * step:
+        wait(0.04)
+        fine.append((pos, diff(view_thumb(), start_f)))
+        turn_view(4, method)
+        pos += 4
+    best = min(fine, key=lambda t: t[1])[0]
+    turn_view(best - pos, method)   # face the start direction again
+    return best / 2.0
+
+
 # ================================================================ hunting (rocks that spawn in random spots)
 def real_drop(before, after):
     """True if HP went down by a believable amount. A huge jump (8,500 -> 500) is an OCR misread
@@ -1580,6 +1658,11 @@ class Macro:
         """Pause the screen watchers, run one sell, and never let an error crash the macro."""
         self.detector.paused.set()
         self.rocks.paused.set()
+        alt = self.cfg.get("alternate", {})
+        sl_key = alt.get("shiftlock_key", "") if self.cfg["mining"].get("mode") == "alternate" else ""
+        if sl_key:
+            pdi.press(sl_key)  # Shift Lock off so the mouse can click the inventory
+            self.wait(0.3)
         try:
             return self._sell()
         except Exception as e:
@@ -1590,6 +1673,9 @@ class Macro:
                 pass
             return 0
         finally:
+            if sl_key:
+                pdi.press(sl_key)  # Shift Lock back on
+                self.wait(0.2)
             self.detector.paused.clear()
             if self.cfg["mining"].get("mode", "stand") != "hunt":
                 self.rocks.paused.clear()
@@ -1766,6 +1852,14 @@ class Macro:
         loop_start = time.monotonic()
         self.stats.rock, self.stats.rock_hp = None, None  # label checks start once a label is read
         hunting = m.get("mode", "stand") == "hunt"
+        alternating = m.get("mode", "stand") == "alternate"
+        alt = self.cfg.get("alternate", {})
+        last_flip, flip_dir = time.monotonic(), 1
+        if alternating:
+            log(f"Alternate mode: turning 180\u00b0 every {alt.get('every_seconds', 10):g}s "
+                f"({alt.get('turn_px', 0):g} px, {alt.get('method', 'shiftlock')}).")
+            if not alt.get("turn_px"):
+                log("  No 180\u00b0 turn size set - run Tools > Calibrate 180\u00b0 turn first. Mining without turning.")
         hunter = Hunter(self) if hunting else None
         if hunting:
             self.rocks.paused.set()  # the hunter reads rock labels itself
@@ -1776,6 +1870,12 @@ class Macro:
                 if not hunter.step():
                     break
             else:
+                if alternating and alt.get("turn_px") and time.monotonic() - last_flip >= alt.get("every_seconds", 10):
+                    self.release_all()
+                    turn_view(flip_dir * alt["turn_px"], alt.get("method", "shiftlock"))
+                    flip_dir, last_flip = -flip_dir, time.monotonic()   # alternate direction so it never drifts
+                    if not self.wait(0.1):
+                        break
                 park_cursor()
                 pdi.mouseDown(); self.mouse_down = True
                 ok = self.wait(m["hold_seconds"])
@@ -2220,6 +2320,7 @@ class App:
             upd["repo"] = DEFAULT_REPO  # repo renamed to Forgite
             save_config(self.cfg)
         self.cfg["mining"].setdefault("mode", "stand")
+        self.cfg.setdefault("alternate", {"every_seconds": 10, "turn_px": 0, "method": "shiftlock", "shiftlock_key": ""})
         self.cfg.setdefault("hunt", {"targets": ["Corruption Crystal"], "anchor": "Dragon Head Pickaxe",
                                      "turn_left": "left", "turn_right": "right", "walk_key": "w", "turn_gain": 0.8,
                                      "center_tolerance": 0.06, "scan_region_frac": [0.0, 0.04, 1.0, 0.8],
@@ -2343,12 +2444,14 @@ class App:
         cb.pack(side="left", padx=(10, 4))
         cb.bind("<<ComboboxSelected>>", lambda e: self.change_biome())
         self.hunt_var = tk.StringVar(value=", ".join(self.cfg["hunt"]["targets"]))
-        hunt_entry = ttk.Entry(top, textvariable=self.hunt_var, width=17)
+        hunt_entry = ttk.Entry(top, textvariable=self.hunt_var, width=15)
         hunt_entry.pack(side="right")
         hunt_entry.bind("<FocusOut>", lambda e: self.save_mode())
         ttk.Label(top, text="Hunt", style="Card.TLabel").pack(side="right", padx=(10, 6))
-        self.mode_var = tk.StringVar(value="Hunt" if self.cfg["mining"].get("mode") == "hunt" else "Stand & mine")
-        mode = ttk.Combobox(top, textvariable=self.mode_var, values=["Stand & mine", "Hunt"], state="readonly", width=11)
+        self.mode_var = tk.StringVar(value={"hunt": "Hunt", "alternate": "Alternate 180\u00b0"}.get(
+            self.cfg["mining"].get("mode"), "Stand & mine"))
+        mode = ttk.Combobox(top, textvariable=self.mode_var, values=["Stand & mine", "Alternate 180\u00b0", "Hunt"],
+                            state="readonly", width=13)
         mode.pack(side="right")
         mode.bind("<<ComboboxSelected>>", lambda e: self.save_mode())
         ttk.Label(top, text="Mode", style="H.TLabel").pack(side="right", padx=(6, 6))
@@ -2386,7 +2489,7 @@ class App:
         self.refresh_ore_list()
 
     def save_mode(self):
-        self.cfg["mining"]["mode"] = "hunt" if self.mode_var.get() == "Hunt" else "stand"
+        self.cfg["mining"]["mode"] = {"Hunt": "hunt", "Alternate 180\u00b0": "alternate"}.get(self.mode_var.get(), "stand")
         self.cfg["hunt"]["targets"] = [t.strip() for t in self.hunt_var.get().split(",") if t.strip()] or \
             ["Corruption Crystal"]
         save_config(self.cfg)
@@ -2480,11 +2583,10 @@ class App:
             ("Pickaxe key", ("mining", "equip_key"), str),
             ("Swing hold (s)", ("mining", "hold_seconds"), float),
             ("Swing release (s)", ("mining", "release_seconds"), float),
-            ("Move to find rocks", ("mining", "move_enabled"), bool),
-            ("Track rock HP label", ("mining", "rock_label_check"), bool),
-            ("Move if no rock for (s)", ("mining", "no_rock_seconds"), float),
-            ("Move if HP stalls for (s)", ("mining", "hp_stall_seconds"), float),
-            ("Move if no ore for (s)", ("mining", "no_ore_timeout_seconds"), float),
+            ("Alternate: turn every (s)", ("alternate", "every_seconds"), float),
+            ("Alternate: 180\u00b0 turn (px)", ("alternate", "turn_px"), float),
+            ("Alternate: turn with", ("alternate", "method"), ("shiftlock", "rightdrag")),
+            ("Shift Lock key (for selling)", ("alternate", "shiftlock_key"), str),
         ]),
         ("General", [
             ("Pause when Roblox unfocused", ("general", "pause_when_unfocused"), bool),
@@ -2579,6 +2681,9 @@ class App:
              "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
+            ("Calibrate 180\u00b0 turn", self.calibrate_turn,
+             "For Alternate mode: spins once in small steps to measure a full turn, saves the 180\u00b0 size."),
+            ("Test 180\u00b0 turn", self.test_turn, "Turns 180\u00b0 once with the saved size so you can check it."),
             ("Test hunt detection", self.test_hunt,
              "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
             ("Test Discord webhook", self.test_webhook,
@@ -2596,6 +2701,42 @@ class App:
                        ).grid(row=i, column=0, sticky="ew", pady=3)
             ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
                       ).grid(row=i, column=1, sticky="w", padx=10)
+
+    def calibrate_turn(self):
+        if self.running():
+            log("Stop the macro first (F8).")
+            return
+        self.save_settings()
+        cfg = load_config()
+        method = cfg["alternate"].get("method", "shiftlock")
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.8)
+        log(f"Calibrating the 180\u00b0 turn ({method}) - don't touch the mouse; it spins once...")
+        half = calibrate_half_turn(method)
+        if not half:
+            log("Couldn't recognise a full turn. Check Shift Lock is on (or switch 'turn with' to rightdrag) "
+                "and try somewhere with a less busy view.")
+            return
+        cfg["alternate"]["turn_px"] = round(half)
+        save_config(cfg)
+        self.cfg["alternate"]["turn_px"] = round(half)
+        UI_Q.put("reload_settings")
+        log(f"180\u00b0 turn = {round(half)} px (saved). Use Test 180\u00b0 turn to check it.")
+
+    def test_turn(self):
+        cfg = load_config()
+        a = cfg["alternate"]
+        if not a.get("turn_px"):
+            log("No 180\u00b0 turn size yet - run Calibrate 180\u00b0 turn first.")
+            return
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.5)
+        turn_view(a["turn_px"], a.get("method", "shiftlock"))
+        log(f"Turned {a['turn_px']} px - you should now face the opposite way.")
 
     def test_hunt(self):
         self.save_mode()
@@ -2874,6 +3015,11 @@ class App:
         m = cfg["mining"]
         if m.get("mode") == "hunt":
             movement = "hunts targets (see above)"
+        elif m.get("mode") == "alternate":
+            a = cfg.get("alternate", {})
+            movement = (f"turns 180\u00b0 every {a.get('every_seconds', 10):g}s ({a.get('turn_px', 0):g} px, "
+                        f"{a.get('method', 'shiftlock')})" if a.get("turn_px") else
+                        "ALTERNATE: no 180\u00b0 turn size yet - run Tools > Calibrate 180\u00b0 turn")
         elif m.get("move_enabled"):
             movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
                         f"no ore {m['no_ore_timeout_seconds']:g}s")
@@ -2952,6 +3098,10 @@ class App:
             elif ev == "f_stop":
                 self.cancel_confirm()
                 self.pause()
+            elif ev == "reload_settings":
+                var = self.setting_vars.get(("alternate", "turn_px"))
+                if var:
+                    var[0].set(str(self.cfg["alternate"]["turn_px"]))
             elif ev == "reload":
                 fresh = load_config()
                 self.cfg["detection"]["region"] = fresh["detection"]["region"]
