@@ -332,6 +332,42 @@
         "Heavenly Orb",
         "Lucky Cat"
       ]
+    },
+    "Eclipse Temple": {
+      "Moon Stone": [
+        "Bamboo",
+        "Root Spire",
+        "Earthite",
+        "Rock Seed",
+        "Dustshard",
+        "Dunewhirl Fossil",
+        "Desert Lapis",
+        "Ruined Mask",
+        "Holy Iris",
+        "Cursed Orb",
+        "Merfarukite",
+        "Invertite",
+        "Umutite"
+      ],
+      "Eclipse Rock": [
+        "Bamboo",
+        "Root Spire",
+        "Earthite",
+        "Rock Seed",
+        "Wraith",
+        "Dustshard",
+        "Dunewhirl Fossil",
+        "Desert Lapis",
+        "Ruined Mask",
+        "Holy Iris",
+        "Cursed Orb",
+        "Merfarukite",
+        "Invertite",
+        "Umutite",
+        "Fireatacckite",
+        "Aidaite",
+        "Ewalkerite"
+      ]
     }
   }
 }

@@ -33,7 +33,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.10.0"
+VERSION = "2.10.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
