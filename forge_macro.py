@@ -11,6 +11,7 @@ import csv
 import datetime as dt
 import difflib
 import json
+import math
 import queue
 import random
 import re
@@ -34,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.10.2"
+VERSION = "2.10.3"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -916,7 +917,7 @@ def ensure_shiftlock(keys, wait=time.sleep):
     return None
 
 
-def turn_view(px, method="shiftlock", chunk=40):
+def turn_view(px, method="shiftlock", chunk=None):
     """Turn the camera fast with raw mouse movement (what Roblox reads for camera/Shift Lock).
     shiftlock: plain movement (with Shift Lock on, the character turns with the camera).
     rightdrag: hold the right button while moving (turns the camera only)."""
@@ -929,58 +930,119 @@ def turn_view(px, method="shiftlock", chunk=40):
         u.mouse_event(0x0008, 0, 0, 0, 0)
         time.sleep(0.03)
     left = int(round(px))
+    chunk = chunk or max(20, -(-abs(left) // 6))   # whole turn in ~6 quick pieces (~50 ms)
     while left:
         d = max(-chunk, min(chunk, left))
         u.mouse_event(0x0001, d, 0, 0, 0)
         left -= d
-        time.sleep(0.004)
+        time.sleep(0.008)
     if method == "rightdrag":
         time.sleep(0.03)
         u.mouse_event(0x0010, 0, 0, 0, 0)
 
 
-def view_thumb(size=(96, 54)):
-    """Small grayscale picture of the game view (Forgite's own window blanked) for comparing views.
-    Tiny sizes are very blurry on purpose: a blurry view changes slowly as the camera turns."""
+def _world_band(img):
+    """The part of the game view that's reliably the 3D world while standing still in Shift Lock: the
+    upper middle band. Skips the top bar, the bottom HUD/hotbar and the character in the middle."""
+    H, W = img.shape[:2]
+    return img[int(H * 0.08):int(H * 0.40), int(W * 0.04):int(W * 0.96)]
+
+
+def view_frame():
     r = roblox_rect()
     img = grab(r)
     a = APP_RECT["r"]
     if a:
         img[max(0, a[1] - r[1]):max(0, a[3] - r[1]), max(0, a[0] - r[0]):max(0, a[2] - r[0])] = 0
-    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(g, size, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (r[3] - r[1])
+
+
+def view_thumb(size=(96, 54), frame=None):
+    """Small grayscale picture of the world band (Forgite's own window blanked) for comparing views.
+    Tiny sizes are very blurry on purpose: a blurry view changes slowly as the camera turns."""
+    g = frame if frame is not None else view_frame()[0]
+    small = cv2.resize(_world_band(g), size, interpolation=cv2.INTER_AREA)
     if size[0] <= 24:
         small = cv2.GaussianBlur(small, (0, 0), 1.2)
     return small.astype(np.int16)
 
 
-def calibrate_half_turn(method="shiftlock", step=25, max_px=14000, wait=None):
-    """Measure pixels per 180 degrees: turn until the view matches where it started again (one full turn).
-    Coarse pass: normal steps, comparing very blurry thumbnails (the 'back to start' dip is wide, so a
-    step can't jump over it). Fine pass: sweep 4 px at a time around that spot with sharp thumbnails.
-    Leaves the camera facing where it started. Returns None if no full turn was recognised."""
+def _band_shift(prev, cur):
+    """Horizontal shift (screen px) of the world band between two frames, or None if unclear."""
+    p = _world_band(prev).astype(np.float32)
+    c = _world_band(cur).astype(np.float32)
+    k = 480.0 / p.shape[1]
+    p = cv2.resize(p, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    c = cv2.resize(c, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    win = cv2.createHanningWindow((p.shape[1], p.shape[0]), cv2.CV_32F)
+    (dx, dy), resp = cv2.phaseCorrelate(p, c, win)
+    if resp < 0.08 or abs(dy) > 0.25 * p.shape[0]:
+        return None
+    return dx / k
+
+
+def calibrate_half_turn(method="shiftlock", step=25, max_px=20000, wait=None, fov_deg=70.0):
+    """Measure mouse pixels per 180 degrees.
+    1) Small test turns: track how far the world slides on screen and convert that to degrees with
+       Roblox's field of view -> a first estimate.
+    2) Turn until the view matches the start again (one full turn), only accepting a match near the
+       estimate, then sweep 4 px at a time there for the exact spot.
+    Leaves the camera facing where it started. Returns None if nothing reliable was found."""
     wait = wait or (lambda s: time.sleep(s))
     diff = lambda x, y: float(np.mean(np.abs(x - y)))
-    start_c, start_f = view_thumb((16, 9)), view_thumb()
-    trail, pos, found = [], 0, None
-    while pos < max_px:
+    f0, H = view_frame()
+    start_c, start_f = view_thumb((16, 9), f0), view_thumb(frame=f0)
+    focal = (H / 2.0) / math.tan(math.radians(fov_deg / 2.0))
+    # --- 1) estimate from screen motion
+    Wpx = f0.shape[1]
+    prev, pos, deg, used, good, amt = f0, 0, 0.0, 0, 0, 4
+    est_full = None
+    for _ in range(24):   # small turns sized so the world slides ~2-6% of the screen each time
+        turn_view(amt, method)
+        pos += amt
+        wait(0.06)
+        cur, _ = view_frame()
+        dx = _band_shift(prev, cur)
+        prev = cur
+        if dx is None or abs(dx) < 0.015 * Wpx:
+            amt = min(amt * 2, 400)
+            continue
+        if abs(dx) > 0.08 * Wpx:
+            amt = max(2, amt // 2)
+            continue
+        deg += math.degrees(math.atan(abs(dx) / focal))
+        used += amt
+        good += 1
+        if good >= 6:
+            break
+    if good >= 4 and deg > 0.5:
+        est_full = 360.0 * used / deg
+        log(f"  turn estimate: ~{est_full / 2:.0f} px per 180\u00b0 (checking with a full turn)")
+    lo, hi = (est_full * 0.6, est_full * 1.6) if est_full else (400, max_px)
+    # --- 2) find the full turn
+    trail, found = [], None
+    while pos < min(max_px, hi + 6 * step):
         turn_view(step, method)
         pos += step
         wait(0.05)
         trail.append((pos, diff(view_thumb((16, 9)), start_c)))
-        if pos < 400 or len(trail) < 8:
+        if pos < lo or len(trail) < 8:
             continue
         diffs = [d for _, d in trail]
         typical = sorted(diffs)[len(diffs) // 2]
-        cand = [i for i in range(len(trail)) if trail[i][0] >= 300]
+        cand = [i for i in range(len(trail)) if lo <= trail[i][0] <= hi]
+        if not cand:
+            continue
         best_i = min(cand, key=lambda i: trail[i][1])
         if trail[best_i][1] < 0.55 * typical and len(trail) - 1 - best_i >= 3 and diffs[-1] > trail[best_i][1] * 1.3:
             found = trail[best_i][0]
             break
     if found is None:
         turn_view(-pos, method)
+        if est_full:
+            log("  full turn not recognised - using the estimate.")
+            return est_full / 2.0
         return None
-    # fine pass around the coarse spot
     lo_px = found - 2 * step
     turn_view(lo_px - pos, method)
     pos = lo_px
@@ -1547,6 +1609,38 @@ def key_name(k):
 EQUIPPED_ONCE = {"done": False}
 
 
+def _fold(w):
+    return re.sub(r"[^a-z]", "", w.lower())
+
+
+def pickaxe_state(log_it=False):
+    """Is the pickaxe in hand? The equipped hotbar slot is drawn bigger (with a full outline), so its
+    'Pickaxe' label is ~15-20% wider than normal. Compare its width with the 'Weapon' label next to it:
+    about 0.94x when not equipped, about 1.12x when equipped.
+    Returns True / False, or None when the hotbar labels can't be read."""
+    x0, y0, x1, y1 = roblox_rect()
+    region = [x0, int(y0 + (y1 - y0) * 0.70), x1, y1]
+    try:
+        sc = Screen(region, scale=2.0)
+    except Exception as e:
+        if log_it:
+            log(f"  pickaxe check failed: {e}")
+        return None
+    pick = [b for w, b in sc.words() if _fold(w).startswith(("pick", "plck", "pickax"))]
+    weap = [b for w, b in sc.words() if _fold(w).startswith(("weap", "wcap", "weab"))]
+    if not pick or not weap:
+        if log_it:
+            log(f"  pickaxe check: couldn't read the hotbar labels (saw: {', '.join(w for w, _ in sc.words()[:12]) or 'nothing'})")
+        return None
+    pb = min(pick, key=lambda b: -b[1])   # lowest one = the hotbar
+    wb = min(weap, key=lambda b: abs(b[1] - pb[1]))
+    ratio = (pb[2] - pb[0]) / max(1, wb[2] - wb[0])
+    state = ratio > 1.03
+    if log_it:
+        log(f"  pickaxe check: label width ratio {ratio:.2f} -> {'EQUIPPED' if state else 'not equipped'}")
+    return state
+
+
 class Macro:
     def __init__(self, cfg, db, stats):
         self.cfg, self.db, self.stats = cfg, db, stats
@@ -1873,10 +1967,26 @@ class Macro:
         """Equip the pickaxe once per app session. The hotbar key toggles it, so pressing it again
         (e.g. after a sell) would unequip it."""
         k = self.cfg["mining"].get("equip_key")
-        if k and not EQUIPPED_ONCE["done"]:
-            pdi.press(k)
+        if not k:
+            return
+        state = pickaxe_state()
+        if state is True:
             EQUIPPED_ONCE["done"] = True
-            self.wait(0.3)
+            return
+        if state is None:   # can't see the hotbar: fall back to equipping once per session
+            if not EQUIPPED_ONCE["done"]:
+                pdi.press(k)
+                EQUIPPED_ONCE["done"] = True
+                self.wait(0.4)
+            return
+        log("Pickaxe isn't equipped - equipping it.")
+        pdi.press(k)
+        EQUIPPED_ONCE["done"] = True
+        self.wait(0.6)
+        if pickaxe_state() is False:
+            log("  Still not equipped - pressing it once more.")
+            pdi.press(k)
+            self.wait(0.6)
 
     # --- main loop
     def reposition(self, why):
@@ -1890,6 +2000,7 @@ class Macro:
         m, s = self.cfg["mining"], self.cfg["sell"]
         self.next_sell = time.monotonic() + s["every_minutes"] * 60
         last_sell_end, empty_full_sells = 0.0, 0
+        last_pick_check = time.monotonic()
         last_summary = last_hourly = time.monotonic()
         now = time.monotonic()
         self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = now
@@ -1956,6 +2067,14 @@ class Macro:
                     if not self.wait(0.08):
                         break
             now = time.monotonic()
+
+            # --- pickaxe still in hand? (checked every ~30s; the hotbar shows which slot is held)
+            if not hunting and now - last_pick_check > 30:
+                last_pick_check = now
+                if pickaxe_state() is False:
+                    self.release_all()
+                    log("Pickaxe got unequipped - re-equipping.")
+                    self.equip()
 
             # --- selling: on the timer, or right away when the stash fills up
             full = (s.get("when_stash_full", True) and self.stats.stash_full_at > last_sell_end
@@ -2408,6 +2527,9 @@ class App:
             fc = RockDB().drops.get("Floating Crystal", [])
             self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(fc))
             self.cfg["migrated_270"] = True
+        if not self.cfg.get("migrated_2103"):  # 2.10.3: new 180-degree calibration, re-measure
+            self.cfg.setdefault("alternate", {})["turn_px"] = 0
+            self.cfg["migrated_2103"] = True
             save_config(self.cfg)
         if not self.cfg.get("migrated_262"):  # 2.6.2: movement off (can't reliably tell a rock is gone)
             self.cfg["mining"]["move_enabled"] = False
@@ -2758,6 +2880,7 @@ class App:
             ("Calibrate 180\u00b0 turn", self.calibrate_turn,
              "For Alternate mode: spins once in small steps to measure a full turn, saves the 180\u00b0 size."),
             ("Test 180\u00b0 turn", self.test_turn, "Turns 180\u00b0 once with the saved size so you can check it."),
+            ("Test pickaxe detection", self.test_pickaxe, "Reads the hotbar and says whether the pickaxe is in hand."),
             ("Test hunt detection", self.test_hunt,
              "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
             ("Test Discord webhook", self.test_webhook,
@@ -2775,6 +2898,13 @@ class App:
                        ).grid(row=i, column=0, sticky="ew", pady=3)
             ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
                       ).grid(row=i, column=1, sticky="w", padx=10)
+
+    def test_pickaxe(self):
+        if not focus_roblox():
+            log("Click into Roblox within 3 seconds...")
+            time.sleep(3)
+        time.sleep(0.4)
+        pickaxe_state(log_it=True)
 
     def calibrate_turn(self):
         if self.running():
