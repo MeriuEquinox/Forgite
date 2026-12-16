@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.11.0"
+VERSION = "2.11.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -406,6 +406,89 @@ class Screen:
 
     def dump(self):
         return [t for t, _, _ in self.lines]
+
+
+def gold_underline(img):
+    """(x0, x1, y) of the longest gold horizontal line in *img* (the selected tab's underline), or None."""
+    if img is None or img.size == 0:
+        return None
+    f = img.astype(np.int16)
+    b, g, r = f[..., 0], f[..., 1], f[..., 2]
+    m = (r > 170) & (g > 120) & (b < 110) & (r - b > 90)
+    best = None
+    for y in range(m.shape[0]):
+        xs = np.nonzero(m[y])[0]
+        if len(xs) < max(20, 0.04 * m.shape[1]):
+            continue
+        if xs.max() - xs.min() > 1.3 * len(xs):   # not one solid line
+            continue
+        if not best or len(xs) > best[3]:
+            best = (int(xs.min()), int(xs.max()), y, len(xs))
+    return best[:3] if best else None
+
+
+def ores_tab_point(sc):
+    """Where to click for the Ores tab of the Sell window, or None.
+    Newer UI: icon tabs with counts ("276" all items, "55" ores) in the row between the
+    "Sell Items" title and the RARITY row - the ores tab is the 2nd count from the left.
+    Older UI: a tab labelled ORES."""
+    named = [b for w, b in sc.words() if w.upper().startswith("ORES") and w.isupper()]
+    if named:
+        return center(min(named, key=lambda b: b[1]))
+    title = sc.find_line("Sell Items") or sc.find_line("Sell Item")
+    rarity = sc.find_line("RARITY") or sc.find_line("Common")
+    if not title:
+        return None
+    t_bottom = max(b[3] for _, b in title)
+    t_h = max(b[3] - b[1] for _, b in title)
+    r_top = min(b[1] for _, b in rarity) if rarity else t_bottom + 4 * t_h
+    isnum = lambda w: re.fullmatch(r"[\d,.]{1,6}", w.strip())
+    counts = [b for w, b in sc.words() if isnum(w) and t_bottom < b[1] and b[3] < r_top]
+    if len(counts) < 2:
+        # the unselected tab's count is dim grey - read the tab row again with the contrast boosted
+        x0, y0 = sc.region[0], sc.region[1]
+        ya, yb = int(t_bottom - y0 + 2), int(r_top - y0 - 2)
+        if yb - ya > 8:
+            g = cv2.cvtColor(sc.img[ya:yb], cv2.COLOR_BGR2GRAY)
+            g = cv2.normalize(g, None, 0, 255, cv2.NORM_MINMAX)
+            g = np.clip((g.astype(np.int16) - 40) * 2, 0, 255).astype(np.uint8)
+            try:
+                lines = ocr_full(cv2.cvtColor(g, cv2.COLOR_GRAY2BGR), 2.0)
+            except Exception:
+                lines = []
+            extra = [(b[0] + x0, b[1] + y0 + ya, b[2] + x0, b[3] + y0 + ya)
+                     for _, _, ws in lines for w, b in ws if isnum(w)]
+            for b in extra:
+                if not any(b[0] < c[2] and c[0] < b[2] for c in counts):   # skip ones already found
+                    counts.append(b)
+    if len(counts) < 2:
+        # last resort: the selected tab has a gold underline; the Ores tab is the next one to its right
+        x0, y0 = sc.region[0], sc.region[1]
+        ya, yb = int(t_bottom - y0), int(r_top - y0)
+        u = gold_underline(sc.img[max(0, ya):max(ya + 1, yb)])
+        if not u:
+            return None
+        ux0, ux1, uy = u
+        w = ux1 - ux0
+        if counts and not (ux0 + x0 <= center(counts[0])[0] <= ux1 + x0):
+            return None   # the one count we read isn't the selected tab - unclear layout
+        return (int(x0 + (ux0 + ux1) / 2 + 1.25 * w), int(y0 + ya + uy - 0.45 * w))
+    # keep the row (same height band) that has the most counts
+    counts.sort(key=lambda b: b[1])
+    rows = []
+    for b in counts:
+        for row in rows:
+            if abs(row[0][1] - b[1]) < (b[3] - b[1]) * 1.2:
+                row.append(b)
+                break
+        else:
+            rows.append([b])
+    row = sorted(max(rows, key=len), key=lambda b: b[0])
+    if len(row) < 2:
+        return None
+    b = row[1]
+    h = b[3] - b[1]
+    return (int(b[0] - 1.2 * h), int((b[1] + b[3]) / 2))   # the crystal icon just left of the count
 
 
 def scroll_shift(prev, cur, page_h):
@@ -1887,14 +1970,32 @@ class Macro:
                 self.close_menus()
                 return 0
 
-        # 3) Ores tab
-        ores_tab = [b for w, b in sc.words() if w.upper().startswith("ORES") and w.isupper()]
-        if ores_tab:
-            roblox_click(*center(min(ores_tab, key=lambda b: b[1])))
+        # 3) Ores tab. The tabs are icons with item counts under the "Sell Items" title:
+        #    [chest 276] = everything, [crystal 55] = ores. Click the 2nd count (or an "ORES" label).
+        tab = None
+        for attempt in range(3):
+            tab = ores_tab_point(sc)
+            if tab:
+                break
+            if not self.wait(0.5):
+                return 0
+            sc = Screen()
+        if not tab:
+            self.fail("Couldn't find the Ores tab in the Sell window - skipping this sell instead of "
+                      "scrolling through every item.")
+            self.close_menus()
+            return 0
+        for attempt in range(2):
+            roblox_click(*tab)
             if not self.wait(s["step_delay"]):
                 return 0
-        else:
-            log("Couldn't find the ORES tab - continuing on the current tab.")
+            sc = Screen()
+            r = sc.region
+            u = gold_underline(sc.img[max(0, int(tab[1] - r[1] - 120)):max(1, int(tab[1] - r[1] + 120))])
+            if not u or abs(r[0] + (u[0] + u[1]) / 2 - tab[0]) < (u[1] - u[0]):
+                log("  Ores tab selected.")
+                break
+            log("  Ores tab didn't switch - clicking it again.")
 
         # 4) work out where the item grid is: below the RARITY row, above the "Hover over..." hint
         sc = Screen()
