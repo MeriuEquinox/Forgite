@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.11.4"
+VERSION = "2.12.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -2176,13 +2176,12 @@ class Macro:
                 # spin: Shift Lock on, turn key + left mouse held the whole time (re-pressed after a sell)
                 if time.monotonic() - last_sl_check > 15:
                     last_sl_check = time.monotonic()
-                    if not shiftlock_on():
+                    if not shiftlock_on() and self.wait(0.5) and not shiftlock_on():
                         self.release_all()
                         log("  Shift Lock went off - turning it back on.")
                         k = ensure_shiftlock(sl_keys, lambda t: self.wait(t))
                         if k is None:
-                            self.fail("Shift Lock is off and couldn't be turned back on - stopping. "
-                                      "Turn it on and press F1 again.")
+                            self.fail("Shift Lock is off and couldn't be turned back on - resetting.")
                             break
                 if spin_key not in self.held_keys:
                     pdi.keyDown(spin_key)
@@ -2261,13 +2260,47 @@ class Macro:
 
         def body():
             try:
-                (body_fn or self.loop)()
-            except Exception as e:
-                self.fail(f"Macro crashed: {e}")
-                try:
-                    self.close_menus()
-                except Exception:
-                    pass
+                if body_fn:   # one-off tools (test sell etc.): run once
+                    try:
+                        body_fn()
+                    except Exception as e:
+                        self.fail(f"Macro crashed: {e}")
+                        try:
+                            self.close_menus()
+                        except Exception:
+                            pass
+                    return
+                # the mining loop never gives up: on any error or failed step, reset and start again
+                restarts, last_restart = 0, 0.0
+                while self.running.is_set() and not self.dead.is_set():
+                    started = time.monotonic()
+                    try:
+                        self.loop()
+                        if not self.running.is_set() or self.dead.is_set():
+                            break   # stopped by the user (F8 / Stop)
+                        why = "the loop hit a problem"
+                    except Exception as e:
+                        why = f"error: {e}"
+                        NOTIFY.error(f"Macro error (resetting): {e}")
+                    if time.monotonic() - started > 600:
+                        restarts = 0   # it had been running fine for a while
+                    restarts += 1
+                    pause = min(60, 5 * restarts)
+                    log(f"Resetting after {why} - restarting in {pause}s (reset #{restarts}).")
+                    try:
+                        self.release_all()
+                        self.close_menus()
+                    except Exception:
+                        pass
+                    end = time.monotonic() + pause
+                    while time.monotonic() < end and self.running.is_set() and not self.dead.is_set():
+                        time.sleep(0.25)
+                    if self.running.is_set() and not self.dead.is_set():
+                        log("Restarting the macro.")
+                        try:
+                            focus_roblox()
+                        except Exception:
+                            pass
             finally:
                 self.release_all()
                 self.detector.stop()
