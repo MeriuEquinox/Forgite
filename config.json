@@ -38,7 +38,7 @@
       0.65
     ],
     "move_enabled": false,
-    "mode": "alternate"
+    "mode": "stand"
   },
   "sell": {
     "enabled": true,
@@ -50,7 +50,9 @@
     "scroll_ticks": 2,
     "scroll_delay": 0.45,
     "max_pages": 40,
-    "scroll_to_top_ticks": 25
+    "scroll_to_top_ticks": 25,
+    "ores_tab_x": 0.311,
+    "ores_tab_y": 0.275
   },
   "detection": {
     "method": "ocr",
@@ -144,11 +146,13 @@
     "every_swings": 1,
     "turn_px": 0,
     "method": "shiftlock",
-    "shiftlock_key": ""
+    "shiftlock_key": "",
+    "spin_key": "right"
   },
   "migrated_230": true,
   "migrated_270": true,
   "migrated_262": true,
   "migrated_241": true,
-  "biome": "Stonewake's Cross"
+  "biome": "Stonewake's Cross",
+  "migrated_2103": true
 }

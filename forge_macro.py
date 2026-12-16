@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.11.3"
+VERSION = "2.11.4"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -1993,36 +1993,13 @@ class Macro:
             t = [b for t_, b, _ in x.lines if "ellitem" in re.sub(r"[^a-z]", "", t_.lower())]
             return t[0] if t else None
         sc = self.settled(sc, title_box)   # the Sell window zooms in - let it finish first
-        tab = None
-        for attempt in range(3):
-            tab = ores_tab_point(sc)
-            if tab:
-                break
-            if not self.wait(0.5):
-                return 0
-            sc = Screen()
-        if not tab:
-            try:
-                cv2.imwrite(str(LOG_DIR / "debug_sell_tabs.png"), sc.img)
-                log("  OCR saw: " + " | ".join(sc.dump()[:25]))
-                log("  Saved logs/debug_sell_tabs.png - send it if this keeps happening.")
-            except Exception:
-                pass
-            self.fail("Couldn't find the Ores tab in the Sell window - skipping this sell instead of "
-                      "scrolling through every item.")
-            self.close_menus()
+        # Ores tab: fixed spot on the screen (fraction of the Roblox window), set in Settings > Selling
+        x0, y0, x1, y1 = roblox_rect()
+        fx, fy = s.get("ores_tab_x", 0.311), s.get("ores_tab_y", 0.275)
+        roblox_click(int(x0 + fx * (x1 - x0)), int(y0 + fy * (y1 - y0)))
+        if not self.wait(s["step_delay"]):
             return 0
-        for attempt in range(2):
-            roblox_click(*tab)
-            if not self.wait(s["step_delay"]):
-                return 0
-            sc = Screen()
-            r = sc.region
-            u = gold_underline(sc.img[max(0, int(tab[1] - r[1] - 120)):max(1, int(tab[1] - r[1] + 120))])
-            if not u or abs(r[0] + (u[0] + u[1]) / 2 - tab[0]) < (u[1] - u[0]):
-                log("  Ores tab selected.")
-                break
-            log("  Ores tab didn't switch - clicking it again.")
+        log(f"  Clicked the Ores tab at ({fx:.3f}, {fy:.3f}) of the window.")
 
         # 4) work out where the item grid is: below the RARITY row, above the "Hover over..." hint
         sc = Screen()
@@ -2932,6 +2909,8 @@ class App:
             ("Sell every (min)", ("sell", "every_minutes"), float),
             ("Sell when stash is full", ("sell", "when_stash_full"), bool),
             ("Inventory key", ("sell", "inventory_key"), str),
+            ("Ores tab spot X (0-1)", ("sell", "ores_tab_x"), float),
+            ("Ores tab spot Y (0-1)", ("sell", "ores_tab_y"), float),
         ]),
         ("Mining", [
             ("Pickaxe key", ("mining", "equip_key"), str),
@@ -3033,6 +3012,8 @@ class App:
              "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
+            ("Set Ores tab spot", self.set_ores_tab,
+             "Open the Sell window, run this, then hold the mouse over the Ores (crystal) tab for 3 seconds."),
             ("Test pickaxe detection", self.test_pickaxe, "Reads the hotbar and says whether the pickaxe is in hand."),
             ("Test hunt detection", self.test_hunt,
              "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
@@ -3051,6 +3032,26 @@ class App:
                        ).grid(row=i, column=0, sticky="ew", pady=3)
             ttk.Label(f, text=hint, style="CardMuted.TLabel", wraplength=330, justify="left"
                       ).grid(row=i, column=1, sticky="w", padx=10)
+
+    def set_ores_tab(self):
+        log("Hover the mouse over the Ores (crystal) tab in the Sell window... recording in 3 seconds.")
+        time.sleep(3)
+        if True:
+            if sys.platform != "win32":
+                return
+            pt = ctypes.wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            x0, y0, x1, y1 = roblox_rect()
+            fx, fy = (pt.x - x0) / max(1, x1 - x0), (pt.y - y0) / max(1, y1 - y0)
+            if not (0 <= fx <= 1 and 0 <= fy <= 1):
+                log("The mouse wasn't over the Roblox window - try again.")
+                return
+            cfg = load_config()
+            cfg["sell"]["ores_tab_x"], cfg["sell"]["ores_tab_y"] = round(fx, 4), round(fy, 4)
+            save_config(cfg)
+            self.cfg["sell"].update(ores_tab_x=round(fx, 4), ores_tab_y=round(fy, 4))
+            UI_Q.put("reload_ores_tab")
+            log(f"Ores tab spot saved: ({fx:.4f}, {fy:.4f}) of the Roblox window.")
 
     def test_pickaxe(self):
         if not focus_roblox():
@@ -3469,6 +3470,11 @@ class App:
             elif ev == "f_stop":
                 self.cancel_confirm()
                 self.pause()
+            elif ev == "reload_ores_tab":
+                for k in ("ores_tab_x", "ores_tab_y"):
+                    var = self.setting_vars.get(("sell", k))
+                    if var:
+                        var[0].set(f"{self.cfg['sell'][k]:.4f}")
             elif ev == "reload_settings":
                 var = self.setting_vars.get(("alternate", "turn_px"))
                 if var:
