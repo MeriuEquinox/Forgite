@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.11.2"
+VERSION = "2.11.3"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -435,8 +435,8 @@ def ores_tab_point(sc):
     named = [b for w, b in sc.words() if w.upper().startswith("ORES") and w.isupper()]
     if named:
         return center(min(named, key=lambda b: b[1]))
-    title = sc.find_line("Sell Items") or sc.find_line("Sell Item")
-    rarity = sc.find_line("RARITY") or sc.find_line("Common")
+    title = [(t, b) for t, b, _ in sc.lines if "ellitem" in re.sub(r"[^a-z]", "", t.lower())]
+    rarity = sc.find_line("RARITY") or sc.find_line("Common") or sc.find_line("Uncommon")
     if not title:
         return None
     t_bottom = max(b[3] for _, b in title)
@@ -1853,6 +1853,19 @@ class Macro:
         return True
 
     # --- selling through the inventory: T -> SELL -> Ores tab -> search each ore -> Sell
+    def settled(self, sc, key, tries=5):
+        """Menus slide/zoom in: wait until *key(screen)* (a box or point) stops moving, return that screen."""
+        last = key(sc)
+        for _ in range(tries):
+            if not self.wait(0.3):
+                return sc
+            nxt = Screen()
+            k = key(nxt)
+            if k is not None and last is not None and all(abs(a - b) <= 3 for a, b in zip(k, last)):
+                return nxt
+            sc, last = nxt, k
+        return sc
+
     def ui_wait_for(self, pred, timeout=4.0):
         """Poll OCR of the Roblox window until pred(screen) is true. Returns the Screen or None."""
         end = time.monotonic() + timeout
@@ -1948,6 +1961,10 @@ class Macro:
 
         # 2) SELL button -> Sell Items window
         if not sell_open(sc):
+            def sell_btn_box(x):
+                b = sorted(x.find_words("SELL"), key=lambda b: b[1]) or sorted(x.find_words("CRAFT"), key=lambda b: b[1])
+                return b[0] if b else None
+            sc = self.settled(sc, sell_btn_box)   # don't click while the inventory is still animating in
             btn = sorted(sc.find_words("SELL"), key=lambda b: b[1])
             craft = sorted(sc.find_words("CRAFT"), key=lambda b: b[1])
             if btn:
@@ -1972,6 +1989,10 @@ class Macro:
 
         # 3) Ores tab. The tabs are icons with item counts under the "Sell Items" title:
         #    [chest 276] = everything, [crystal 55] = ores. Click the 2nd count (or an "ORES" label).
+        def title_box(x):
+            t = [b for t_, b, _ in x.lines if "ellitem" in re.sub(r"[^a-z]", "", t_.lower())]
+            return t[0] if t else None
+        sc = self.settled(sc, title_box)   # the Sell window zooms in - let it finish first
         tab = None
         for attempt in range(3):
             tab = ores_tab_point(sc)
@@ -1981,6 +2002,12 @@ class Macro:
                 return 0
             sc = Screen()
         if not tab:
+            try:
+                cv2.imwrite(str(LOG_DIR / "debug_sell_tabs.png"), sc.img)
+                log("  OCR saw: " + " | ".join(sc.dump()[:25]))
+                log("  Saved logs/debug_sell_tabs.png - send it if this keeps happening.")
+            except Exception:
+                pass
             self.fail("Couldn't find the Ores tab in the Sell window - skipping this sell instead of "
                       "scrolling through every item.")
             self.close_menus()
