@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.11.1"
+VERSION = "2.11.2"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -2384,9 +2384,12 @@ def check_for_update(repo):
     """Returns dict(tag, version, notes, assets, newer) for the latest release."""
     rel = http_get(f"https://api.github.com/repos/{repo}/releases/latest")
     tag = rel["tag_name"]
+    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    newer = parse_version(tag) > parse_version(VERSION)
+    # a just-published release has no files for a few minutes while GitHub builds the exe
+    building = newer and not any(n in assets for n in ("Forgite-source.zip", "ForgeMacro-source.zip"))
     return {"tag": tag, "notes": rel.get("body") or "", "url": rel.get("html_url"),
-            "assets": {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])},
-            "newer": parse_version(tag) > parse_version(VERSION)}
+            "assets": assets, "newer": newer and not building, "building": building}
 
 
 def merge_defaults(user, defaults):
@@ -2458,7 +2461,7 @@ def apply_update(info):
     assets = info["assets"]
     src_zip = assets.get("Forgite-source.zip") or assets.get("ForgeMacro-source.zip")
     if not src_zip:
-        raise RuntimeError("Release has no Forgite-source.zip asset.")
+        raise RuntimeError("This release is still being built - try again in a few minutes.")
     z = zipfile.ZipFile(io.BytesIO(http_get(src_zip, binary=True)))
     names = {Path(n).name: n for n in z.namelist() if not n.endswith("/")}
 
@@ -2471,7 +2474,7 @@ def apply_update(info):
     if getattr(sys, "frozen", False):
         exe_url = assets.get("Forgite.exe") or assets.get("ForgeMacro.exe")
         if not exe_url:
-            raise RuntimeError("Release has no Forgite.exe asset.")
+            raise RuntimeError("This release is still being built - try again in a few minutes.")
         exe = Path(sys.executable)
         new = exe.with_name(exe.stem + ".new.exe")
         new.write_bytes(http_get(exe_url, binary=True, timeout=120))
@@ -3251,6 +3254,9 @@ class App:
             if silent and messagebox.askyesno(
                     "Update available", f"{info['tag']} is available (you have v{VERSION}).\nUpdate now?"):
                 self.do_update()
+        elif info.get("building"):
+            self.update_status.set(f"{info['tag']} is still being built - check again in a few minutes.")
+            self.update_btn.state(["disabled"])
         else:
             self.update_status.set(f"You're up to date (latest is {info['tag']}).")
             self.update_btn.state(["disabled"])
