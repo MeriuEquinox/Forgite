@@ -39,9 +39,8 @@ To publish a new version, bump `VERSION` in `forge_macro.py`, push, and create a
 
 Note: using macros in Roblox can break the game's or Roblox's rules. Use it at your own risk.
 
-## Alternate 180° mode
-Mines in front, turns around fast, mines behind, turns back, over and over.
-1. Forgite checks Shift Lock is on before turning (it tries Shift, then Ctrl, or your own key from Settings).
-2. Mining tab → Mode: **Alternate 180°**.
-3. Press F1. The first time, it measures the 180° turn by itself (keep the mouse still). After that it turns after every swing.
-4. Settings → Mining: how often to turn, the turn size, `shiftlock` or `rightdrag`, and optionally your Shift Lock key so it's toggled off while selling.
+## Spin & mine mode
+Spins in place while mining so it hits ores all around you.
+1. Mining tab → Mode: **Spin & mine**.
+2. Press F1. Forgite turns Shift Lock on (tries Shift, then Ctrl, or your own key from Settings), then holds the Right arrow and the left mouse button the whole time.
+3. When it sells, it lets go, turns Shift Lock off so it can click the menus, and turns it back on afterwards.

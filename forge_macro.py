@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.10.3"
+VERSION = "2.11.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -406,6 +406,24 @@ class Screen:
 
     def dump(self):
         return [t for t, _, _ in self.lines]
+
+
+def scroll_shift(prev, cur, page_h):
+    """How far the grid content moved up between two reads (px). Matches the same tile names in both
+    reads and takes the most common vertical shift; a full page if nothing matches."""
+    votes = []
+    for t, b in cur:
+        n = norm_name(t)
+        for pt, pb in prev:
+            if norm_name(pt) == n and abs(pb[0] - b[0]) < 0.5 * max(8, b[3] - b[1]) * 4:
+                d = pb[1] - b[1]
+                if d > 2:
+                    votes.append(d)
+    if not votes:
+        return float(page_h)
+    votes.sort()
+    best = max(votes, key=lambda v: sum(1 for u in votes if abs(u - v) <= 6))
+    return float(np.median([u for u in votes if abs(u - best) <= 6]))
 
 
 def grid_labels(sc):
@@ -1793,15 +1811,21 @@ class Macro:
         self.rocks.paused.set()
         alt = self.cfg.get("alternate", {})
         sl_key = ""
-        if self.cfg["mining"].get("mode") == "alternate" and shiftlock_on():
-            for k in [alt.get("shiftlock_key", "")] if alt.get("shiftlock_key") else ["shift", "ctrl"]:
-                pdi.press(k)  # Shift Lock off so the mouse can click the inventory
+        self.release_all()   # let go of the mouse / spin key before touching menus
+        self.wait(0.2)
+        if shiftlock_on():   # Shift Lock pins the cursor in the middle - menus can't be clicked like that
+            for k in [alt.get("shiftlock_key", "")] if alt.get("shiftlock_key") else ["ctrl", "shift"]:
+                pdi.press(k)
                 self.wait(0.35)
                 if not shiftlock_on():
                     sl_key = k
+                    alt["shiftlock_key"] = k
+                    log(f"  Shift Lock off for selling ('{k}').")
                     break
                 pdi.press(k)
                 self.wait(0.2)
+            else:
+                log("  Couldn't turn Shift Lock off - the sell clicks may miss.")
         try:
             return self._sell()
         except Exception as e:
@@ -1816,6 +1840,8 @@ class Macro:
                 self.wait(0.3)
                 if ensure_shiftlock([sl_key], lambda t: self.wait(t)) is None:
                     log("  Couldn't turn Shift Lock back on after selling.")
+                else:
+                    log("  Shift Lock back on.")
             self.detector.paused.clear()
             if self.cfg["mining"].get("mode", "stand") != "hunt":
                 self.rocks.paused.clear()
@@ -1891,6 +1917,8 @@ class Macro:
 
         # 5) page through the grid, clicking every tile whose name is on the sell list
         wanted_set, picked, last_sig, retried = set(wanted), [], None, False
+        clicked = []          # (ore, x, content_y) of every tile clicked - content_y = y + scroll offset
+        offset, prev_labels = 0.0, None
         for page in range(1, s.get("max_pages", 40) + 1):
             if not self.running.is_set():
                 return 0
@@ -1907,6 +1935,9 @@ class Macro:
                 break
             retried = False
             last_sig = sig
+            if prev_labels is not None:
+                offset += scroll_shift(prev_labels, labels, bottom - top)
+            prev_labels = labels
             new_picks = []
             for t, bx in sorted(labels, key=lambda tb: (round(tb[1][1] / 20), tb[1][0])):
                 h = min(bx[3] - bx[1], win[3] * 0.016)  # label height (capped against loose OCR boxes)
@@ -1914,23 +1945,26 @@ class Macro:
                 if cy > bottom - 4:
                     continue  # icon not on screen yet; it will be after the next scroll
                 ore = self.matcher.best(t)
-                if ore not in wanted_set or ore in picked:
+                if ore not in wanted_set:
+                    continue
+                # the same ore can have several tiles (one per rarity) - click each tile once
+                if any(o == ore and abs(x - cx) < 2 * h and abs(y - (cy + offset)) < 3 * h for o, x, y in clicked):
                     continue
                 roblox_click(cx, cy)
-                picked.append(ore)
+                clicked.append((ore, cx, cy + offset))
+                if ore not in picked:
+                    picked.append(ore)
                 new_picks.append(ore)
                 if not self.wait(s["click_delay"]):
                     return 0
             log(f"  page {page}: read {len(labels)} labels, picked {', '.join(new_picks) or 'none'}")
-            if set(picked) >= wanted_set:
-                break
             wheel_over(gx, gy, -s.get("scroll_ticks", 2))
             if not self.wait(s.get("scroll_delay", 0.45)):
                 return 0
 
         sc = Screen()
         sel = re.search(r"S?ELECTED\s*(\d+)", " ".join(sc.dump()), re.I)
-        log(f"Picked {len(picked)}: {', '.join(picked) or 'nothing'}"
+        log(f"Picked {len(clicked)} tiles ({len(picked)} ore types): {', '.join(picked) or 'nothing'}"
             + (f" (game shows SELECTED {sel.group(1)})" if sel else ""))
 
         # 6) Sell -> "HEY! Do you want to sell these items for ...?" -> YES
@@ -1952,11 +1986,11 @@ class Macro:
                     roblox_click(*confirm_yes(conf))
                     gone = self.ui_wait_for(lambda x: confirm_yes(x) is None, timeout=4)
                     log("Sold." if gone else "Clicked YES, but the confirmation is still showing.")
-                    for o in picked:
+                    for o, _, _ in clicked:
                         self.stats.sold[o] += 1
                         self.stats.hour_sold[o] += 1
         self.close_menus()
-        return len(picked)
+        return len(clicked)
 
     def fail(self, message):
         """Log a problem and send it to Discord with a screenshot of what's on screen right now."""
@@ -2011,32 +2045,19 @@ class Macro:
         hunting = m.get("mode", "stand") == "hunt"
         alternating = m.get("mode", "stand") == "alternate"
         alt = self.cfg.get("alternate", {})
-        flip_dir, swings = 1, 0
         sl_keys = [k for k in [alt.get("shiftlock_key", "")] if k] or ["shift", "ctrl"]
+        spin_key = alt.get("spin_key", "right") or "right"
+        last_sl_check = time.monotonic()
         if alternating:
-            every = max(1, int(alt.get("every_swings", 1)))
-            if alt.get("method", "shiftlock") == "shiftlock":
-                k = ensure_shiftlock(sl_keys, lambda t: self.wait(t))
-                if k is None:
-                    self.fail("Alternate mode needs Shift Lock, and it couldn't be turned on. Turn it on in Roblox "
-                              "(Esc > Settings > Shift Lock Switch) or set 'Shift Lock key' in Settings > Mining.")
-                    return
-                if k:
-                    sl_keys = [k]
-                    alt["shiftlock_key"] = k
-                log("  Shift Lock is on.")
-            if not alt.get("turn_px"):
-                log("  No 180\u00b0 turn size yet - calibrating now (don't touch the mouse)...")
-                half = calibrate_half_turn(alt.get("method", "shiftlock"), wait=lambda t: self.wait(t))
-                if not half:
-                    self.fail("Couldn't measure the 180\u00b0 turn. Make sure Shift Lock is on and try "
-                              "Tools > Calibrate 180\u00b0 turn somewhere with a less busy view.")
-                    return
-                alt["turn_px"] = round(half)
-                c = load_config(); c.setdefault("alternate", {})["turn_px"] = round(half); save_config(c)
-                log(f"  180\u00b0 turn = {round(half)} px (saved).")
-            log(f"Alternate mode: turning 180\u00b0 after every {every if every > 1 else ''}"
-                f"{' swings' if every > 1 else 'swing'} ({alt['turn_px']:g} px, {alt.get('method', 'shiftlock')}).")
+            k = ensure_shiftlock(sl_keys, lambda t: self.wait(t))
+            if k is None:
+                self.fail("Spin mode needs Shift Lock, and it couldn't be turned on. Turn it on in Roblox "
+                          "(Esc > Settings > Shift Lock Switch) or set 'Shift Lock key' in Settings > Mining.")
+                return
+            if k:
+                sl_keys = [k]
+                alt["shiftlock_key"] = k
+            log(f"Spin mode: Shift Lock on, holding '{spin_key}' and the mouse to spin and mine all around.")
         hunter = Hunter(self) if hunting else None
         if hunting:
             self.rocks.paused.set()  # the hunter reads rock labels itself
@@ -2046,26 +2067,32 @@ class Macro:
             if hunting:
                 if not hunter.step():
                     break
+            elif alternating:
+                # spin: Shift Lock on, turn key + left mouse held the whole time (re-pressed after a sell)
+                if time.monotonic() - last_sl_check > 15:
+                    last_sl_check = time.monotonic()
+                    if not shiftlock_on():
+                        self.release_all()
+                        log("  Shift Lock went off - turning it back on.")
+                        k = ensure_shiftlock(sl_keys, lambda t: self.wait(t))
+                        if k is None:
+                            self.fail("Shift Lock is off and couldn't be turned back on - stopping. "
+                                      "Turn it on and press F1 again.")
+                            break
+                if spin_key not in self.held_keys:
+                    pdi.keyDown(spin_key)
+                    self.held_keys.add(spin_key)
+                if not self.mouse_down:
+                    pdi.mouseDown(); self.mouse_down = True
+                if not self.wait(1.0):
+                    break
             else:
-                if not alternating:
-                    park_cursor()
+                park_cursor()
                 pdi.mouseDown(); self.mouse_down = True
                 ok = self.wait(m["hold_seconds"])
                 pdi.mouseUp(); self.mouse_down = False
                 if not ok or not self.wait(m["release_seconds"]):
                     break
-                swings += 1
-                if alternating and swings % every == 0:
-                    if alt.get("method", "shiftlock") == "shiftlock" and not shiftlock_on():
-                        log("  Shift Lock went off - turning it back on before turning.")
-                        if ensure_shiftlock(sl_keys, lambda t: self.wait(t)) is None:
-                            self.fail("Shift Lock is off and couldn't be turned back on - stopping so the turns "
-                                      "don't go wrong. Turn it on and press F1 again.")
-                            break
-                    turn_view(flip_dir * alt["turn_px"], alt.get("method", "shiftlock"))
-                    flip_dir = -flip_dir   # right, then left: never drifts away from the start direction
-                    if not self.wait(0.08):
-                        break
             now = time.monotonic()
 
             # --- pickaxe still in hand? (checked every ~30s; the hotbar shows which slot is held)
@@ -2513,7 +2540,7 @@ class App:
             save_config(self.cfg)
         self.cfg["mining"].setdefault("mode", "stand")
         self.cfg.setdefault("alternate", {"turn_px": 0, "method": "shiftlock", "shiftlock_key": ""})
-        self.cfg["alternate"].setdefault("every_swings", 1)
+        self.cfg["alternate"].setdefault("spin_key", "right")
         self.cfg.setdefault("hunt", {"targets": ["Corruption Crystal"], "anchor": "Dragon Head Pickaxe",
                                      "turn_left": "left", "turn_right": "right", "walk_key": "w", "turn_gain": 0.8,
                                      "center_tolerance": 0.06, "scan_region_frac": [0.0, 0.04, 1.0, 0.8],
@@ -2644,9 +2671,9 @@ class App:
         hunt_entry.pack(side="right")
         hunt_entry.bind("<FocusOut>", lambda e: self.save_mode())
         ttk.Label(top, text="Hunt", style="Card.TLabel").pack(side="right", padx=(10, 6))
-        self.mode_var = tk.StringVar(value={"hunt": "Hunt", "alternate": "Alternate 180\u00b0"}.get(
+        self.mode_var = tk.StringVar(value={"hunt": "Hunt", "alternate": "Spin & mine"}.get(
             self.cfg["mining"].get("mode"), "Stand & mine"))
-        mode = ttk.Combobox(top, textvariable=self.mode_var, values=["Stand & mine", "Alternate 180\u00b0", "Hunt"],
+        mode = ttk.Combobox(top, textvariable=self.mode_var, values=["Stand & mine", "Spin & mine", "Hunt"],
                             state="readonly", width=13)
         mode.pack(side="right")
         mode.bind("<<ComboboxSelected>>", lambda e: self.save_mode())
@@ -2685,7 +2712,7 @@ class App:
         self.refresh_ore_list()
 
     def save_mode(self):
-        self.cfg["mining"]["mode"] = {"Hunt": "hunt", "Alternate 180\u00b0": "alternate"}.get(self.mode_var.get(), "stand")
+        self.cfg["mining"]["mode"] = {"Hunt": "hunt", "Spin & mine": "alternate"}.get(self.mode_var.get(), "stand")
         self.cfg["hunt"]["targets"] = [t.strip() for t in self.hunt_var.get().split(",") if t.strip()] or \
             ["Corruption Crystal"]
         save_config(self.cfg)
@@ -2779,9 +2806,7 @@ class App:
             ("Pickaxe key", ("mining", "equip_key"), str),
             ("Swing hold (s)", ("mining", "hold_seconds"), float),
             ("Swing release (s)", ("mining", "release_seconds"), float),
-            ("Alternate: turn every N swings", ("alternate", "every_swings"), int),
-            ("Alternate: 180\u00b0 turn (px)", ("alternate", "turn_px"), float),
-            ("Alternate: turn with", ("alternate", "method"), ("shiftlock", "rightdrag")),
+            ("Spin: turn key (held)", ("alternate", "spin_key"), str),
             ("Shift Lock key (for selling)", ("alternate", "shiftlock_key"), str),
         ]),
         ("General", [
@@ -2877,9 +2902,6 @@ class App:
              "Does a real sell right now: picks your sell-list ores, clicks Sell, then YES."),
             ("Test detection (toggle)", self.toggle_test,
              "Mine by hand; the Log shows the rock you're on, its HP, and each ore you pick up."),
-            ("Calibrate 180\u00b0 turn", self.calibrate_turn,
-             "For Alternate mode: spins once in small steps to measure a full turn, saves the 180\u00b0 size."),
-            ("Test 180\u00b0 turn", self.test_turn, "Turns 180\u00b0 once with the saved size so you can check it."),
             ("Test pickaxe detection", self.test_pickaxe, "Reads the hotbar and says whether the pickaxe is in hand."),
             ("Test hunt detection", self.test_hunt,
              "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
@@ -3233,9 +3255,8 @@ class App:
             movement = "hunts targets (see above)"
         elif m.get("mode") == "alternate":
             a = cfg.get("alternate", {})
-            movement = (f"turns 180\u00b0 after every {a.get('every_swings', 1)} swing(s) in Shift Lock "
-                        f"({a.get('turn_px', 0):g} px)" if a.get("turn_px") else
-                        "turns 180\u00b0 after every swing (measures the turn first - keep the mouse still)")
+            movement = (f"spins: Shift Lock on, holds '{a.get('spin_key', 'right') or 'right'}' + mouse "
+                        f"to mine all around")
         elif m.get("move_enabled"):
             movement = (f"moves when no rock for {m['no_rock_seconds']:g}s / HP stalls {m['hp_stall_seconds']:g}s / "
                         f"no ore {m['no_ore_timeout_seconds']:g}s")
