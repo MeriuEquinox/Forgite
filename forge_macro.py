@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.13.1"
+VERSION = "2.13.2"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -500,8 +500,8 @@ def scroll_shift(prev, cur, page_h):
         for pt, pb in prev:
             if norm_name(pt) == n and abs(pb[0] - b[0]) < 0.5 * max(8, b[3] - b[1]) * 4:
                 d = pb[1] - b[1]
-                if d > 2:
-                    votes.append(d)
+                if d > -4:
+                    votes.append(max(0.0, d))
     if not votes:
         return float(page_h)
     votes.sort()
@@ -2130,10 +2130,20 @@ class Macro:
                     continue
                 log(f"  page {page}: list didn't move when scrolled - reached the end")
                 break
+            if prev_labels is not None:
+                shift = scroll_shift(prev_labels, labels, bottom - top)
+                if shift < 4:   # same tiles in the same place (OCR text can differ a little) = didn't move
+                    if not retried:
+                        retried = True
+                        wheel_over(gx, gy, -s.get("scroll_ticks", 2) - 1)
+                        if not self.wait(s.get("scroll_delay", 0.45) + 0.3):
+                            return 0
+                        continue
+                    log(f"  page {page}: list didn't move when scrolled - reached the end")
+                    break
+                offset += shift
             retried = False
             last_sig = sig
-            if prev_labels is not None:
-                offset += scroll_shift(prev_labels, labels, bottom - top)
             prev_labels = labels
             new_picks = []
             for t, bx in sorted(labels, key=lambda tb: (round(tb[1][1] / 20), tb[1][0])):
@@ -2160,9 +2170,15 @@ class Macro:
                 return 0
 
         sc = Screen()
-        sel = re.search(r"S?ELECTED\s*(\d+)", " ".join(sc.dump()), re.I)
+        text = " ".join(sc.dump())
+        stacks = re.search(r"(\d+)\s*stacks?", text, re.I)
+        n_stacks = int(stacks.group(1)) if stacks else None
         log(f"Picked {len(clicked)} tiles ({len(picked)} ore types): {', '.join(picked) or 'nothing'}"
-            + (f" (game shows SELECTED {sel.group(1)})" if sel else ""))
+            + (f" - game shows {n_stacks} stacks selected" if n_stacks is not None else ""))
+        if picked and n_stacks == 0 and not self.dry_run:
+            log("  The game shows nothing selected - skipping Sell this time.")
+            self.close_menus()
+            return 0
 
         # 6) Sell -> "HEY! Do you want to sell these items for ...?" -> YES
         if picked and self.dry_run:
@@ -2171,12 +2187,18 @@ class Macro:
                 roblox_click(*center(clear[0]))  # undo the selection
                 self.wait(0.4)
         elif picked:
-            sell_btn = [b for w, b in sc.words() if w == "Sell"]
+            sell_btn = [b for w, b in sc.words() if w.lower() == "sell"]
             if not sell_btn:
                 self.fail("Couldn't find the Sell button.")
             else:
-                roblox_click(*center(max(sell_btn, key=lambda b: b[1])))
-                conf = self.ui_wait_for(lambda x: confirm_yes(x) is not None, timeout=4)
+                btn = max(sell_btn, key=lambda b: (b[1], b[0]))   # the big button, bottom right
+                conf = None
+                for attempt in range(2):
+                    roblox_click(*center(btn))
+                    conf = self.ui_wait_for(lambda x: confirm_yes(x) is not None, timeout=3)
+                    if conf:
+                        break
+                    log("  No YES/NO after clicking Sell - clicking it again.")
                 if not conf:
                     self.fail("The sell confirmation (YES/NO) didn't appear - nothing was sold.")
                 else:
