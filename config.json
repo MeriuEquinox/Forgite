@@ -63,14 +63,18 @@
     "template_threshold": 0.85,
     "discord_webhook_url": "",
     "rare_ores": [
+      "Aidaite",
       "Aqujade",
       "Arcane Crystal",
       "Crimsonite",
       "Cryptex",
       "Darkryte",
       "Demonite",
+      "Eclipse Stone",
       "Etherealite",
+      "Ewalkerite",
       "Eye Ore",
+      "Fireatacckite",
       "Fireite",
       "Galaxite",
       "Galestor",
@@ -78,10 +82,12 @@
       "Heavenite",
       "Heavenly Orb",
       "Iceite",
+      "Invertite",
       "Lightite",
       "Lucky Cat",
       "Magmaite",
       "Malachite",
+      "Merfarukite",
       "Meteorite",
       "Moltenfrost",
       "Mythril",
@@ -90,6 +96,7 @@
       "Sanctis",
       "Snowite",
       "Suryafal",
+      "Umutite",
       "Uranium",
       "Voidstar"
     ],
@@ -110,7 +117,11 @@
     "rare": true,
     "hourly_summary": true,
     "errors": true,
-    "screenshots": true
+    "screenshots": true,
+    "status_updates": true,
+    "status_minutes": 10,
+    "status_screenshot": true,
+    "summary_minutes": 30
   },
   "hunt": {
     "targets": [

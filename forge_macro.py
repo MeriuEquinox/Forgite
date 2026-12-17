@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.12.0"
+VERSION = "2.13.0"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -800,6 +800,18 @@ class RockWatcher:
 
 
 # ================================================================ Discord notifications
+ECLIPSE_RARE = ["Merfarukite", "Invertite", "Umutite", "Eclipse Stone", "Fireatacckite", "Aidaite", "Ewalkerite"]
+
+RUN = {"resets": 0, "errors": 0, "sells": 0, "tiles_sold": 0, "rare_log": [], "last_reset": "",
+       "started": None}
+
+
+def _fmt_dur(sec):
+    sec = int(sec)
+    h, m = divmod(sec // 60, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
 class Notifier:
     """Discord webhook: batched rare-ore pings, hourly summaries, and errors with a screenshot."""
     AMBER, RED, GREEN = 0xF59E0B, 0xEF4444, 0x22C55E
@@ -852,6 +864,8 @@ class Notifier:
 
     # --- rare ores: collected for a few seconds so a burst becomes one message
     def rare(self, ore, n):
+        RUN["rare_log"].append((dt.datetime.now().strftime("%H:%M"), ore, n, time.time()))
+        del RUN["rare_log"][:-200]
         if self.opt("rare"):
             with self.lock:
                 self.pending[ore] += n
@@ -868,6 +882,7 @@ class Notifier:
 
     # --- errors: screenshot of the Roblox window; the same error at most once every 2 minutes
     def error(self, message):
+        RUN["errors"] += 1
         if not self.opt("errors"):
             return
         now = time.monotonic()
@@ -883,22 +898,83 @@ class Notifier:
                 png = None
         self.post({"title": "⚠️ Forgite error", "description": message, "color": self.RED}, png)
 
-    # --- hourly summary
-    def summary(self, stats, hour_counts, hour_sold, minutes):
+    def _screenshot(self):
+        try:
+            ok, buf = cv2.imencode(".png", cv2.resize(grab(roblox_rect()), None, fx=0.6, fy=0.6,
+                                                     interpolation=cv2.INTER_AREA))
+            return buf.tobytes() if ok else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _context(cfg):
+        m = cfg.get("mining", {})
+        mode = {"hunt": "Hunt", "alternate": "Spin & mine"}.get(m.get("mode"), "Stand & mine")
+        veins = ", ".join(cfg.get("rocks_selected", [])) or "-"
+        return f"{cfg.get('biome', '?')} \u00b7 {veins} \u00b7 {mode}"
+
+    # --- short status update (every few minutes): is it alive, how is it doing
+    def status(self, stats, period_counts, minutes):
+        if not self.opt("status_updates"):
+            return
+        up = time.monotonic() - stats.start
+        total = sum(stats.counts.values())
+        p_total = sum(period_counts.values())
+        rate_s = total / up * 3600 if up > 60 else 0
+        rate_p = p_total / (minutes * 60) * 3600 if minutes > 0.5 else 0
+        rare_p = [r for r in RUN["rare_log"] if r[3] >= time.time() - minutes * 60]
+        top = " \u00b7 ".join(f"{o} {n}" for o, n in period_counts.most_common(6)) or "nothing yet"
+        desc = (f"**Running {_fmt_dur(up)}** \u2014 {self._context(self.cfg)}\n"
+                f"Last {minutes:.0f} min: **{p_total}** ores ({rate_p:.0f}/hr) \u2014 {top}\n"
+                f"Session: **{total}** ores ({rate_s:.0f}/hr) \u00b7 {RUN['sells']} sells "
+                f"({RUN['tiles_sold']} stacks) \u00b7 {RUN['resets']} resets")
+        if rare_p:
+            desc += "\nRare: " + ", ".join(f"{o} x{n}" for _, o, n, _ in rare_p[-8:])
+        if p_total == 0 and minutes >= 5:
+            desc += "\n\u26a0\ufe0f No ores picked up in this period."
+        self.post({"title": "\U0001f4e1 Status", "description": desc[:3900],
+                   "color": self.GREEN if p_total else self.RED},
+                  self._screenshot() if self.opt("status_screenshot") else None)
+
+    # --- detailed summary (every 30 min by default)
+    def summary(self, stats, period_counts, period_sold, minutes):
         if not self.opt("hourly_summary"):
             return
-        total = sum(hour_counts.values())
-        mined = "\n".join(f"{o}: {n}" for o, n in hour_counts.most_common(15)) or "nothing picked up"
-        sold = ", ".join(f"{o}" for o in hour_sold) or "nothing"
+        up = time.monotonic() - stats.start
+        hrs_p = max(minutes / 60, 1e-6)
+        hrs_s = max(up / 3600, 1e-6)
+        p_total = sum(period_counts.values())
+        s_total = sum(stats.counts.values())
+        rare = set(self.cfg.get("detection", {}).get("rare_ores", [])) if self.cfg else set()
+        rows = []
+        for o, n in period_counts.most_common(20):
+            mark = "*" if o in rare else " "
+            rows.append(f"{mark}{o[:17]:<17} {n:>5} {n / hrs_p:>6.0f}/h {stats.counts[o]:>6}")
+        table = ("```\n Ore                got   rate   total\n" + "\n".join(rows)
+                 + "\n(* = rare)\n```") if rows else "nothing picked up"
+        sold = ", ".join(f"{o} x{n}" for o, n in period_sold.most_common(15)) or "nothing"
+        rare_s = Counter()
+        for _, o, n, _ in RUN["rare_log"]:
+            rare_s[o] += n
+        rare_recent = "\n".join(f"`{t}` **{o}** x{n}" for t, o, n, _ in RUN["rare_log"][-10:]) or "none yet"
         fields = [
-            {"name": f"Mined ({total})", "value": mined[:1000], "inline": True},
-            {"name": "Session", "value": stats.summary()[:1000], "inline": True},
-            {"name": "Sold", "value": sold[:1000], "inline": False},
+            {"name": "Overview", "inline": False, "value": (
+                f"{self._context(self.cfg)}\n"
+                f"Period: **{p_total}** ores in {minutes:.0f} min ({p_total / hrs_p:.0f}/hr)\n"
+                f"Session: **{s_total}** ores in {_fmt_dur(up)} ({s_total / hrs_s:.0f}/hr), "
+                f"{len(stats.counts)} ore types")},
+            {"name": f"Mined this period ({p_total})", "value": table[:1020], "inline": False},
+            {"name": "Rare finds (latest)", "value": rare_recent[:1020], "inline": True},
+            {"name": "Rare totals (session)", "inline": True,
+             "value": ("\n".join(f"{o}: {n}" for o, n in rare_s.most_common(10)) or "none")[:1020]},
+            {"name": "Selling", "inline": False, "value": (
+                f"{RUN['sells']} sells, {RUN['tiles_sold']} stacks this session\n"
+                f"This period: {sold}")[:1020]},
+            {"name": "Health", "inline": False, "value": (
+                f"{RUN['resets']} resets \u00b7 {RUN['errors']} errors"
+                + (f" \u00b7 last reset: {RUN['last_reset']}" if RUN["last_reset"] else ""))[:1020]},
         ]
-        if stats.rock:
-            fields.append({"name": "Mining", "value": stats.rock, "inline": True})
-        self.post({"title": f"⏱️ Hourly summary ({minutes:.0f} min)", "color": self.GREEN,
-                   "fields": fields})
+        self.post({"title": f"\U0001f4ca Summary ({minutes:.0f} min)", "color": self.GREEN, "fields": fields})
 
 
 NOTIFY = Notifier()
@@ -1644,6 +1720,8 @@ class Stats:
         with self.lock:
             self.counts[ore] += n
             self.hour_counts[ore] += n
+            if getattr(self, "period_hook", None) is not None:
+                self.period_hook[ore] += n
             self.last_ore_time = time.monotonic()
         with open(self.csv_path, "a", newline="") as f:
             csv.writer(f).writerow([dt.datetime.now().isoformat(timespec="seconds"), ore, n])
@@ -2091,6 +2169,8 @@ class Macro:
                     roblox_click(*confirm_yes(conf))
                     gone = self.ui_wait_for(lambda x: confirm_yes(x) is None, timeout=4)
                     log("Sold." if gone else "Clicked YES, but the confirmation is still showing.")
+                    RUN["sells"] += 1
+                    RUN["tiles_sold"] += len(clicked)
                     for o, _, _ in clicked:
                         self.stats.sold[o] += 1
                         self.stats.hour_sold[o] += 1
@@ -2140,7 +2220,9 @@ class Macro:
         self.next_sell = time.monotonic() + s["every_minutes"] * 60
         last_sell_end, empty_full_sells = 0.0, 0
         last_pick_check = time.monotonic()
-        last_summary = last_hourly = time.monotonic()
+        last_summary = last_hourly = last_status = time.monotonic()
+        status_counts = Counter()
+        self.stats.period_hook = status_counts
         now = time.monotonic()
         self.stats.last_ore_time = self.stats.rock_seen = self.stats.hp_changed = now
         selected = set(self.cfg.get("rocks_selected", []))
@@ -2247,7 +2329,12 @@ class Macro:
             if now - last_summary > 60:
                 log("STATS " + self.stats.summary())
                 last_summary = now
-            if now - last_hourly >= 3600:
+            al = self.cfg.get("webhook", {})
+            if now - last_status >= max(1, al.get("status_minutes", 10)) * 60:
+                NOTIFY.status(self.stats, status_counts, (now - last_status) / 60)
+                status_counts.clear()
+                last_status = now
+            if now - last_hourly >= max(5, al.get("summary_minutes", 30)) * 60:
                 NOTIFY.summary(self.stats, self.stats.hour_counts, self.stats.hour_sold, (now - last_hourly) / 60)
                 self.stats.hour_counts, self.stats.hour_sold = Counter(), Counter()
                 last_hourly = now
@@ -2285,6 +2372,8 @@ class Macro:
                     if time.monotonic() - started > 600:
                         restarts = 0   # it had been running fine for a while
                     restarts += 1
+                    RUN["resets"] += 1
+                    RUN["last_reset"] = f"{dt.datetime.now():%H:%M} ({why[:80]})"
                     pause = min(60, 5 * restarts)
                     log(f"Resetting after {why} - restarting in {pause}s (reset #{restarts}).")
                     try:
@@ -2695,6 +2784,15 @@ class App:
             fc = RockDB().drops.get("Floating Crystal", [])
             self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(fc))
             self.cfg["migrated_270"] = True
+        if not self.cfg.get("migrated_2130"):  # 2.13.0: Eclipse Temple rare ores, status updates
+            self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(ECLIPSE_RARE))
+            wh = self.cfg.setdefault("webhook", {})
+            wh.setdefault("status_updates", True)
+            wh.setdefault("status_minutes", 10)
+            wh.setdefault("status_screenshot", True)
+            wh.setdefault("summary_minutes", 30)
+            self.cfg["migrated_2130"] = True
+            save_config(self.cfg)
         if not self.cfg.get("migrated_2103"):  # 2.10.3: new 180-degree calibration, re-measure
             self.cfg.setdefault("alternate", {})["turn_px"] = 0
             self.cfg["migrated_2103"] = True
@@ -2960,7 +3058,11 @@ class App:
             ("Rare ores", ("detection", "rare_ores"), list),
             ("Discord webhook", ("detection", "discord_webhook_url"), str),
             ("Rare ores", ("webhook", "rare"), bool),
-            ("Hourly summary", ("webhook", "hourly_summary"), bool),
+            ("Detailed summary", ("webhook", "hourly_summary"), bool),
+            ("Summary every (min)", ("webhook", "summary_minutes"), float),
+            ("Status updates", ("webhook", "status_updates"), bool),
+            ("Status every (min)", ("webhook", "status_minutes"), float),
+            ("Screenshot in status", ("webhook", "status_screenshot"), bool),
             ("Errors + screenshot", ("webhook", "errors"), bool),
         ]),
     ]
@@ -3051,7 +3153,7 @@ class App:
             ("Test hunt detection", self.test_hunt,
              "Lists every hunt target label and the anchor it can see right now, with positions. No movement."),
             ("Test Discord webhook", self.test_webhook,
-             "Sends a test rare-ore ping, an hourly summary and an error with a screenshot to your webhook."),
+             "Sends a test rare-ore ping, a status update, a summary and an error with a screenshot to your webhook."),
             ("Read screen text (debug)", self.debug_screen,
              "Logs everything OCR can read in the Roblox window and saves logs/debug_screen.png."),
             ("Set pickup popup region",
@@ -3178,12 +3280,13 @@ class App:
         NOTIFY.post({"title": "\U0001f48e Rare ore (test)", "description": "**Sanctis** x1\n**Voidstar** x1",
                      "color": Notifier.AMBER})
         demo = Counter({"Sanctis": 11, "Moltenfrost": 3, "Malachite": 3})
-        NOTIFY.summary(self.stats, demo, Counter({"Snowite": 1, "Galestor": 1}), 60)
+        NOTIFY.status(self.stats, demo, 10)
+        NOTIFY.summary(self.stats, demo, Counter({"Snowite": 1, "Galestor": 1}), 30)
         focus_roblox()
         time.sleep(0.6)
         NOTIFY.last_error.clear()
         NOTIFY.error("Test error - this is what an error alert looks like.")
-        log("Sent 3 test messages to the webhook (check Discord).")
+        log("Sent 4 test messages to the webhook (check Discord).")
 
     def reset_popup_region(self):
         cfg = load_config()
