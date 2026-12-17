@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.13.2"
+VERSION = "2.13.3"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -1077,7 +1077,7 @@ def shiftlock_on():
     if sys.platform != "win32":
         return False
     u = ctypes.windll.user32
-    x0, y0, x1, y1 = roblox_rect()
+    x0, y0, _w, _h = roblox_rect(); x1, y1 = x0 + _w, y0 + _h
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
     snapped = 0
     for dx, dy in ((0.18, 0.22), (-0.2, 0.18)):
@@ -1145,7 +1145,7 @@ def view_frame():
     a = APP_RECT["r"]
     if a:
         img[max(0, a[1] - r[1]):max(0, a[3] - r[1]), max(0, a[0] - r[0]):max(0, a[2] - r[0])] = 0
-    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (r[3] - r[1])
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), r[3]
 
 
 def view_thumb(size=(96, 54), frame=None):
@@ -1811,8 +1811,8 @@ def pickaxe_state(log_it=False):
     'Pickaxe' label is ~15-20% wider than normal. Compare its width with the 'Weapon' label next to it:
     about 0.94x when not equipped, about 1.12x when equipped.
     Returns True / False, or None when the hotbar labels can't be read."""
-    x0, y0, x1, y1 = roblox_rect()
-    region = [x0, int(y0 + (y1 - y0) * 0.70), x1, y1]
+    x0, y0, _w, _h = roblox_rect(); x1, y1 = x0 + _w, y0 + _h
+    region = [x0, int(y0 + (y1 - y0) * 0.70), x1 - x0, int((y1 - y0) * 0.30)]
     try:
         sc = Screen(region, scale=2.0)
     except Exception as e:
@@ -2086,7 +2086,7 @@ class Macro:
             return t[0] if t else None
         sc = self.settled(sc, title_box)   # the Sell window zooms in - let it finish first
         # Ores tab: fixed spot on the screen (fraction of the Roblox window), set in Settings > Selling
-        x0, y0, x1, y1 = roblox_rect()
+        x0, y0, _w, _h = roblox_rect(); x1, y1 = x0 + _w, y0 + _h
         fx, fy = s.get("ores_tab_x", 0.311), s.get("ores_tab_y", 0.275)
         roblox_click(int(x0 + fx * (x1 - x0)), int(y0 + fy * (y1 - y0)))
         if not self.wait(s["step_delay"]):
@@ -2112,9 +2112,30 @@ class Macro:
         if not self.wait(0.5):
             return 0
 
-        # 5) page through the grid, clicking every tile whose name is on the sell list
+        # 5) page through the grid, clicking every tile whose name is on the sell list.
+        #    Clicking a selected tile UNselects it, so after every click read the game's "N stacks"
+        #    counter: if it went down, that tile was already picked - click it again to re-pick it.
+        stacks_region = None
+        st_words = [b for w, b in Screen().words() if re.fullmatch(r"stacks?\W*", w, re.I)]
+        if st_words:
+            b = max(st_words, key=lambda b: b[1])
+            h = max(8, b[3] - b[1])
+            stacks_region = [int(b[0] - 5 * h), int(b[1] - 0.7 * h), int(12 * h), int(2.4 * h)]
+
+        def read_stacks():
+            if not stacks_region:
+                return None
+            try:
+                m_ = re.search(r"(\d+)\s*stacks?", " ".join(Screen(stacks_region, scale=2.5).dump()), re.I)
+            except Exception:
+                return None
+            return int(m_.group(1)) if m_ else None
+        n_sel = read_stacks()
+        if stacks_region is None:
+            log("  (couldn't find the 'stacks' counter - can't double-check clicks)")
         wanted_set, picked, last_sig, retried = set(wanted), [], None, False
         clicked = []          # (ore, x, content_y) of every tile clicked - content_y = y + scroll offset
+        seen = []             # tiles found already picked (re-picked, not new)
         offset, prev_labels = 0.0, None
         for page in range(1, s.get("max_pages", 40) + 1):
             if not self.running.is_set():
@@ -2155,9 +2176,21 @@ class Macro:
                 if ore not in wanted_set:
                     continue
                 # the same ore can have several tiles (one per rarity) - click each tile once
-                if any(o == ore and abs(x - cx) < 2 * h and abs(y - (cy + offset)) < 3 * h for o, x, y in clicked):
+                if any(o == ore and abs(x - cx) < 2 * h and abs(y - (cy + offset)) < 3 * h for o, x, y in clicked + seen):
                     continue
                 roblox_click(cx, cy)
+                if not self.wait(s["click_delay"]):
+                    return 0
+                now_sel = read_stacks()
+                if now_sel is not None and n_sel is not None and now_sel < n_sel:
+                    roblox_click(cx, cy)   # it was already picked and we just unpicked it - pick it again
+                    if not self.wait(s["click_delay"]):
+                        return 0
+                    now_sel = read_stacks()
+                    seen.append((ore, cx, cy + offset))   # remember where it is, but it's not a new tile
+                    n_sel = now_sel if now_sel is not None else n_sel
+                    continue   # not a new tile
+                n_sel = now_sel if now_sel is not None else n_sel
                 clicked.append((ore, cx, cy + offset))
                 if ore not in picked:
                     picked.append(ore)
@@ -3222,7 +3255,7 @@ class App:
                 return
             pt = ctypes.wintypes.POINT()
             ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-            x0, y0, x1, y1 = roblox_rect()
+            x0, y0, _w, _h = roblox_rect(); x1, y1 = x0 + _w, y0 + _h
             fx, fy = (pt.x - x0) / max(1, x1 - x0), (pt.y - y0) / max(1, y1 - y0)
             if not (0 <= fx <= 1 and 0 <= fy <= 1):
                 log("The mouse wasn't over the Roblox window - try again.")
