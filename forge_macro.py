@@ -35,7 +35,7 @@ try:
 except ImportError:
     pytesseract = None
 
-VERSION = "2.13.0"
+VERSION = "2.13.1"
 DEFAULT_REPO = "MeriuEquinox/Forgite"
 
 # ================================================================ setup
@@ -840,6 +840,11 @@ class Notifier:
         payload = {"username": "Forgite", "embeds": [embed]}
         if content:
             payload["content"] = content
+            payload["allowed_mentions"] = {"parse": ["everyone", "users", "roles"]}
+        else:
+            # silent: shows up in the channel but doesn't buzz anyone (Discord "suppress notifications")
+            payload["flags"] = 4096
+            payload["allowed_mentions"] = {"parse": []}
 
         def send():
             try:
@@ -877,8 +882,17 @@ class Notifier:
                 batch, self.pending = self.pending, Counter()
             if batch:
                 lines = "\n".join(f"**{o}** x{n}" for o, n in batch.most_common())
+                wh = (self.cfg or {}).get("webhook", {})
+                ping_ores = {o.lower() for o in wh.get("ping_ores", ["Fireatacckite"])}
+                hit = [o for o in batch if o.lower() in ping_ores]
+                content = None
+                if hit:
+                    who = str(wh.get("ping_who", "@everyone")).strip() or "@everyone"
+                    if who.isdigit():
+                        who = f"<@{who}>"
+                    content = f"{who} {', '.join(hit)}!"
                 self.post({"title": "\U0001f48e Rare ore" + ("s" if len(batch) > 1 else ""),
-                           "description": lines, "color": self.AMBER})
+                           "description": lines, "color": self.AMBER}, content=content)
 
     # --- errors: screenshot of the Roblox window; the same error at most once every 2 minutes
     def error(self, message):
@@ -2784,6 +2798,12 @@ class App:
             fc = RockDB().drops.get("Floating Crystal", [])
             self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(fc))
             self.cfg["migrated_270"] = True
+        if not self.cfg.get("migrated_2131"):  # 2.13.1: only Fireatacckite pings, everything else silent
+            wh = self.cfg.setdefault("webhook", {})
+            wh.setdefault("ping_ores", ["Fireatacckite"])
+            wh.setdefault("ping_who", "@everyone")
+            self.cfg["migrated_2131"] = True
+            save_config(self.cfg)
         if not self.cfg.get("migrated_2130"):  # 2.13.0: Eclipse Temple rare ores, status updates
             self.cfg["detection"]["rare_ores"] = sorted(set(self.cfg["detection"]["rare_ores"]) | set(ECLIPSE_RARE))
             wh = self.cfg.setdefault("webhook", {})
@@ -2791,6 +2811,8 @@ class App:
             wh.setdefault("status_minutes", 10)
             wh.setdefault("status_screenshot", True)
             wh.setdefault("summary_minutes", 30)
+            wh.setdefault("ping_ores", ["Fireatacckite"])
+            wh.setdefault("ping_who", "@everyone")
             self.cfg["migrated_2130"] = True
             save_config(self.cfg)
         if not self.cfg.get("migrated_2103"):  # 2.10.3: new 180-degree calibration, re-measure
@@ -3060,6 +3082,8 @@ class App:
             ("Rare ores", ("webhook", "rare"), bool),
             ("Detailed summary", ("webhook", "hourly_summary"), bool),
             ("Summary every (min)", ("webhook", "summary_minutes"), float),
+            ("Ping only for (ores)", ("webhook", "ping_ores"), list),
+            ("Ping who (user ID / @everyone)", ("webhook", "ping_who"), str),
             ("Status updates", ("webhook", "status_updates"), bool),
             ("Status every (min)", ("webhook", "status_minutes"), float),
             ("Screenshot in status", ("webhook", "status_screenshot"), bool),

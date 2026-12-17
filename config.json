@@ -121,7 +121,11 @@
     "status_updates": true,
     "status_minutes": 10,
     "status_screenshot": true,
-    "summary_minutes": 30
+    "summary_minutes": 30,
+    "ping_ores": [
+      "Fireatacckite"
+    ],
+    "ping_who": "@everyone"
   },
   "hunt": {
     "targets": [
